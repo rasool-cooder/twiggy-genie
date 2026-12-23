@@ -1,0 +1,40 @@
+# Environment & secrets
+.env
+.env.local
+.env.*.local
+.env.*
+!.env.example
+*.env
+secrets/
+*.pem
+*.p12
+*.pfx
+*.key
+credentials.json
+service-account*.json
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+ENV/
+virtualenv/
+.pytest_cache/
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+
+# Node / Frontend
+node_modules/
+.vercel/
+frontend/dist/
+frontend/.vite/
+
+# Logs & eval artifacts (keep generated report json if desired)
+*.log
+.DS_Store
+Thumbs.db

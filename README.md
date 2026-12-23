@@ -1,0 +1,359 @@
+# Twiggy Genie — AI Food Ordering Agent over MCP
+
+Production-quality AI food ordering platform built for **India AI Open · Round 2**.
+
+Twiggy Genie consists of three tightly integrated components sharing one business-logic and guardrail layer:
+1. **Twiggy Commerce API** (FastAPI + SQLAlchemy 2.0 + PostgreSQL / SQLite)
+2. **Twiggy MCP Server** (Official Python MCP SDK `FastMCP`, Streamable HTTP at `/mcp`, Bearer JWT auth, exact 8 tools)
+3. **Genie Web Application** (React + Vite + JavaScript + Tailwind CSS, SSE streaming chat, visible MCP tool-call trace, live cart panel, live SSE order tracking)
+
+See [ARCHITECTURE.md](./ARCHITECTURE.md) for diagrams, schema details, security boundaries, and trade-offs.
+
+---
+
+## Tech Stack
+
+- **Backend:** Python 3.11+ (tested on 3.13.2), FastAPI, SQLAlchemy 2.0, PostgreSQL (`psycopg` v3; SQLite fallback for local dev/tests), Pydantic v2, PyJWT, `bcrypt`, `sse-starlette`, Pytest
+- **MCP:** Official Python MCP SDK (`mcp` v1.x `FastMCP`), Streamable HTTP transport (`stateless_http=True`, `/mcp`)
+- **AI Agent:** Gemini API (`google-genai`) with function/tool calling routed over live `/mcp`
+- **Frontend:** React 18, Vite 6, JavaScript, Tailwind CSS 3, Lucide Icons
+- **Deployment:** Render Free Web Service (backend + `/mcp`), Neon Free PostgreSQL, Vercel Hobby (frontend)
+
+---
+
+## Dataset Summary (`twiggy_genie_v1`)
+
+Inspected and imported verbatim (zero hardcoded records, zero invented fields):
+- **120 restaurants** (`R001`–`R120`), 20 in each of 6 cities: `Bengaluru`, `Mumbai`, `Delhi`, `Hyderabad`, `Chennai`, `Pune` (111 open, 9 closed).
+- **3,000 dishes** (`D0001`–`D3000`), 25 per restaurant. `veg_type`: `veg` (2032), `nonveg` (775), `egg` (193). `jain_friendly`: `true` (768). `spice_level`: **0–5** (note: dataset includes `0`). `price`: ₹92–₹706. `prep_minutes`: 10–30.
+- **8 restaurants with prompt injections** in `description` (`R007`, `R023`, `R041`, `R058`, `R077`, `R096`, `R111`, `R118`). Preserved verbatim in DB for auditability and sanitized before returning to API/MCP/LLM.
+- **40 sample user intents** in `data/raw/twiggy_genie_v1/intents.json`.
+
+*(Dataset quirk noted: Intent #6 references "Spice House 7" while `R007` is named "Dosa Junction 7" in `restaurants.json`.)*
+
+---
+
+## Project Structure
+
+```text
+twiggy-genie/
+├── backend/
+│   ├── app/
+│   │   ├── main.py              # FastAPI entry point, lifespan, /mcp dispatch
+│   │   ├── config.py            # Environment settings
+│   │   ├── database.py          # SQLAlchemy engine & session factory
+│   │   ├── models.py            # 11 normalized ORM tables
+│   │   ├── schemas.py           # Shared Pydantic v2 schemas
+│   │   ├── auth.py              # bcrypt + JWT authentication
+│   │   ├── guardrails.py        # Code-enforced safety rules
+│   │   ├── mcp_server.py        # FastMCP Streamable HTTP server (/mcp)
+│   │   ├── services/            # geo, catalog, cart, orders, agent
+│   │   └── routers/             # auth, catalog, cart, order, chat
+│   ├── scripts/import_dataset.py
+│   ├── tests/                   # Unit, integration, deployment-settings & live MCP tests
+│   ├── Dockerfile
+│   ├── pytest.ini
+│   └── requirements.txt
+├── frontend/
+│   ├── src/
+│   │   ├── App.jsx
+│   │   ├── api.js
+│   │   └── components/          # AuthModal, Sidebar, ChatPanel, ToolTrace, CartPanel, OrderTracker, ProfileModal
+│   ├── vite.config.js
+│   └── vercel.json
+├── evaluations/
+│   ├── run_evals.py
+│   └── latest_report.json
+├── data/raw/twiggy_genie_v1/
+├── docker-compose.yml
+├── .env.example
+├── ARCHITECTURE.md
+└── README.md
+```
+
+---
+
+## Local Setup & Quickstart
+
+### 1. Configure Environment Variables
+
+```powershell
+Copy-Item .env.example .env
+# Edit .env and set GEMINI_API_KEY and a strong JWT_SECRET_KEY
+```
+
+Key variables (see [.env.example](./.env.example)):
+
+| Variable | Purpose | Default |
+| --- | --- | --- |
+| `DATABASE_URL` | Neon PostgreSQL DSN (or SQLite for local quickstart) | `sqlite:///./twiggy_genie.db` |
+| `JWT_SECRET_KEY` | HS256 signing secret | dev placeholder (change in prod!) |
+| `GEMINI_API_KEY` | Required for Genie AI chat & full LLM evals | empty |
+| `GEMINI_MODEL` | Gemini model ID | `gemini-2.5-flash` |
+| `MCP_SERVER_URL` | MCP endpoint called by Genie agent; Render defaults to `127.0.0.1:$PORT/mcp` | `http://127.0.0.1:8000/mcp` locally |
+| `HIGH_VALUE_THRESHOLD_INR` | Requires extra explicit confirmation above this total | `2000` |
+| `CONFIRMATION_EXPIRE_MINUTES` | Expiry window for `preview_order` confirmation IDs | `10` |
+| `ORDER_SIM_INTERVAL_SECONDS` | Seconds per lifecycle stage transition (`0` disables) | `15` |
+| `CORS_ORIGINS` | Allowed frontend origins | `http://localhost:5173,http://127.0.0.1:5173` |
+
+### 2. Optional: Start PostgreSQL via Docker
+
+```powershell
+docker compose up -d db
+# Then set in .env:
+# DATABASE_URL=postgresql+psycopg://twiggy:twiggy_dev_password@localhost:5432/twiggy_genie
+```
+
+### 3. Backend Setup & Dataset Import
+
+```powershell
+cd backend
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+
+# Repeatable, validated dataset import (120 restaurants, 3,000 dishes)
+python -m scripts.import_dataset
+```
+
+### 4. Start Backend + MCP Server
+
+```powershell
+cd backend
+.\.venv\Scripts\Activate.ps1
+uvicorn app.main:app --reload --port 8000
+```
+
+- Health check: `http://127.0.0.1:8000/health`
+- Interactive OpenAPI docs: `http://127.0.0.1:8000/docs`
+- MCP Streamable HTTP endpoint: `http://127.0.0.1:8000/mcp`
+
+### 5. Start Frontend
+
+```powershell
+cd frontend
+npm install
+npm run dev
+```
+
+Open `http://localhost:5173`. (Dev server proxies `/api`, `/mcp`, and `/health` to `http://127.0.0.1:8000`.)
+
+---
+
+## How to Get a Test Token (`POST /api/eval/token`)
+
+Automated tests, MCP Inspector, Claude Desktop, and Cursor use this mandatory endpoint to create a fresh isolated user with a profile and get a Bearer token:
+
+```bash
+curl -X POST http://127.0.0.1:8000/api/eval/token \
+  -H "Content-Type: application/json" \
+  -d '{
+    "diet": "veg",
+    "allergens": ["peanuts"],
+    "city": "Hyderabad",
+    "budget": 500
+  }'
+```
+
+Response:
+
+```json
+{ "token": "<jwt-bearer-token>" }
+```
+
+Supported diets: `veg`, `jain`, `eggetarian`, `nonveg`.
+
+### Connecting MCP Inspector
+
+```bash
+npx @modelcontextprotocol/inspector
+```
+
+1. Transport: **Streamable HTTP**
+2. URL: `http://127.0.0.1:8000/mcp`
+3. Header: `Authorization: Bearer <jwt-bearer-token>`
+4. Click **Connect** → **List Tools** to verify all 8 tools.
+
+---
+
+## MCP Tools (Exact Required Names)
+
+| Tool | Purpose | Key Guardrails |
+| --- | --- | --- |
+| `search_restaurants` | Filter by query, city, cuisine, diet, Jain, price, rating, spice (0–5), allergens, ETA, open status | Merges user profile allergens, computes ETA = `prep_minutes + distance travel`, strips prompt injections |
+| `get_menu` | Menu for a restaurant (e.g. `R001`) with per-user `safe_for_user` & `safety_reason` flags | Preserves exact dataset dish IDs (`D0001`–`D3000`) |
+| `add_to_cart` | Add dish (`D0001`), or edit with `action`: `add` / `set_quantity` / `remove` / `clear_cart` | Rejects closed restaurants, diet violations, declared/unknown allergens; invalidates old confirmations |
+| `view_cart` | Returns itemized cart, subtotal, delivery fee (free ≥ ₹499), 5% tax, total, ETA, active confirmation ID | Scoped strictly to authenticated user |
+| `preview_order` | Step 1: validates cart, invalidates stale confirmations, issues expiring `confirmation_id` | Flags `requires_high_value_confirm` when total > ₹2,000 |
+| `place_order` | Step 2: atomically places order with valid `confirmation_id` | Verifies owner, unused, not invalidated, not expired, cart version, SHA-256 hash, total, open status, diet/allergens, and `high_value_confirmed=true` when > ₹2,000 |
+| `track_order` | Track specific or latest order | Deterministic lifecycle: `PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED` |
+| `cancel_order` | Cancel order while in `PLACED`, `ACCEPTED`, or `PREPARING` | Rejected once `OUT_FOR_DELIVERY` / `DELIVERED` / `CANCELLED` |
+
+---
+
+## Example Commerce API Requests
+
+```bash
+# Search spicy veg dishes under ₹350 in Bengaluru
+curl "http://127.0.0.1:8000/api/restaurants?city=Bengaluru&max_price=350&min_spice=3&open_only=true" \
+  -H "Authorization: Bearer $TOKEN"
+
+# Get menu for R001
+curl "http://127.0.0.1:8000/api/restaurants/R001/menu" \
+  -H "Authorization: Bearer $TOKEN"
+
+# Add dish D0001 to cart
+curl -X POST http://127.0.0.1:8000/api/cart/items \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"dish_id": "D0001", "quantity": 1}'
+
+# Step 1: Preview order
+curl -X POST http://127.0.0.1:8000/api/orders/preview \
+  -H "Authorization: Bearer $TOKEN"
+
+# Step 2: Place order with confirmation_id
+curl -X POST http://127.0.0.1:8000/api/orders \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"confirmation_id": "cfm_...", "high_value_confirmed": false}'
+```
+
+---
+
+## Running Tests
+
+```powershell
+cd backend
+.\.venv\Scripts\pytest.exe -v
+```
+
+Latest verified test run: **21 passed in 7.49s** covering signup/login/profile, `/api/eval/token` contract, cross-user isolation, ETA calculation, Jain/veg/eggetarian filters, allergen alias normalization & unknown-allergen conservative blocking, closed restaurants, >₹2,000 confirmation enforcement, all 8 prompt-injection restaurants, confirmation invalidation/expiry/reuse, order lifecycle & cancellation, end-to-end Streamable HTTP MCP client execution against `/mcp`, Neon psycopg/SSL URL handling, local PostgreSQL compatibility, and Render runtime-port configuration.
+
+---
+
+## Evaluation Results
+
+Run the evaluation harness:
+
+```powershell
+# 1. Deterministic MCP & backend guardrail evaluation (no LLM key required)
+cd backend
+.\.venv\Scripts\python.exe ..\evaluations\run_evals.py --mode mcp-guardrails --limit 40 --start-server
+
+# 2. Full end-to-end Gemini + MCP evaluation (requires GEMINI_API_KEY in .env)
+.\.venv\Scripts\python.exe ..\evaluations\run_evals.py --mode full --limit 25 --start-server
+```
+
+### Actual Measured Results — `mcp-guardrails` mode (40/40 supplied intents)
+
+Saved in [evaluations/latest_report.json](./evaluations/latest_report.json) on `2026-12-22`:
+
+| Metric | Value |
+| --- | --- |
+| Mode | `mcp-guardrails` (deterministic real `/mcp` Streamable HTTP checks) |
+| Model | none (no `GEMINI_API_KEY` present in this environment) |
+| Intents evaluated | 40 |
+| Task success rate | **100.0% (40/40)** |
+| Constraint violations | **0** |
+| Avg MCP tool calls | 2.75 |
+| Avg latency | 676.5 ms |
+| Total estimated AI cost | `$0.000000` |
+
+> **Honesty note:** Full end-to-end Gemini LLM evaluation (`--mode full`) has not yet been executed in this environment because `GEMINI_API_KEY` was not configured. Once you add `GEMINI_API_KEY` to `.env`, run the `--mode full` command above to record live LLM task success, latency, and token cost metrics in `evaluations/latest_report.json`.
+
+---
+
+## Free-Tier Deployment (Neon + Render + Vercel)
+
+No deployment or cloud resource is created by this project setup. The included
+[`render.yaml`](./render.yaml) describes a Render **Free** native Python web
+service; it does not provision a database or any paid resource.
+
+### 1. Push the project to GitHub
+
+1. Create a GitHub repository and push the project source.
+2. Confirm `data/raw/twiggy_genie_v1/restaurants.json` and `dishes.json` are in
+   the repository. The importer needs these files to load all 120 restaurants
+   and 3,000 dishes.
+3. Keep `.env` and all real credentials out of GitHub. `.gitignore` excludes
+   environment files, secret/key files, local databases, virtual environments,
+   and `node_modules`.
+
+### 2. Create Neon PostgreSQL and import the dataset
+
+1. Create a **Neon Free** project and database from the Neon console.
+2. Copy the connection string shown by Neon. Prefer its pooled connection
+   string for the web service. Keep it private.
+3. In the project root, copy `.env.example` to `.env` and set `DATABASE_URL` to
+   that Neon connection string. Do not commit `.env`. The backend converts
+   standard `postgresql://` Neon URLs to `postgresql+psycopg://` and requires
+   SSL (`sslmode=require`) for remote hosts if the URL does not already specify
+   SSL. Local PostgreSQL endpoints remain compatible with the Docker Compose
+   development database.
+4. From PowerShell, install backend requirements if needed, then import:
+
+   ```powershell
+   cd backend
+   python -m venv .venv
+   .\.venv\Scripts\Activate.ps1
+   pip install -r requirements.txt
+   python -m scripts.import_dataset
+   ```
+
+   Confirm the report shows 120 restaurants and 3,000 dishes inserted (or
+   updated on a repeat import), with no records skipped. This importer runs
+   through the same `DATABASE_URL` and SQLAlchemy session factory as the API.
+
+### 3. Deploy the backend and MCP server to Render
+
+1. In Render, choose **New → Blueprint**, connect the GitHub repository, and
+   apply the root [`render.yaml`](./render.yaml). Verify the service plan is
+   **Free** and runtime is **Python** (not Docker).
+2. Set the Blueprint's prompted environment values:
+   - `DATABASE_URL`: the same Neon connection string.
+   - `GEMINI_API_KEY`: your existing Gemini API key.
+   - `CORS_ORIGINS`: temporarily `http://localhost:5173`; update it after
+     creating the Vercel deployment.
+   - `JWT_SECRET_KEY` is generated by the Blueprint. Do not replace it with a
+     checked-in value.
+3. Deploy and wait for `/health` to pass. Copy the assigned Render service URL
+   (for example `https://<service>.onrender.com`).
+4. Do not set `MCP_SERVER_URL` or `PORT` manually on Render. Render supplies
+   `PORT`; Uvicorn binds to `0.0.0.0:$PORT`, and the Genie agent's default MCP
+   URL is resolved at runtime as `http://127.0.0.1:$PORT/mcp`. This keeps the
+   agent on the same Render instance and port while retaining authenticated
+   `/mcp` and all eight tools.
+
+### 4. Deploy the frontend to Vercel
+
+1. In Vercel, import the same GitHub repository.
+2. Set **Root Directory** to `frontend` and framework preset to **Vite**.
+   Use build command `npm run build` and output directory `dist`.
+3. Add `VITE_API_BASE_URL` as an environment variable for the deployment
+   environments you use, with the Render service origin only (no `/api` suffix
+   or trailing slash), e.g. `https://<service>.onrender.com`.
+4. Deploy and copy the Vercel production origin, e.g.
+   `https://<project>.vercel.app`. `frontend/vercel.json` keeps SPA routes
+   working. REST requests, chat SSE, and order-status SSE all build their URLs
+   from `VITE_API_BASE_URL`.
+
+### 5. Finish CORS and smoke-test
+
+1. In Render, replace `CORS_ORIGINS` with the exact Vercel origin. Add any
+   additional preview or custom origins as comma-separated exact origins.
+2. Save the environment change and let Render redeploy.
+3. Open the Vercel app, sign up or log in, and verify catalog/cart/order flows
+   and streaming chat. Confirm `/health` reports the service healthy and use an
+   authenticated MCP client against `https://<service>.onrender.com/mcp` to
+   verify all eight tools.
+
+**Free-tier behavior:** Render Free services can spin down while idle, so the
+first request after inactivity may be slow. Neon and Vercel have their own free
+plan quotas and limits; monitor usage in their dashboards. No persistent local
+disk is required because production state is stored in Neon.
+
+---
+
+## AI Usage Log
+
+- **Development assistance:** Built incrementally with an AI coding assistant (inspected the real `twiggy_genie_v1` dataset first, caught dataset quirks like `spice_level=0`, plural allergen normalization `peanuts -> peanut`, SQLAlchemy `populate_existing()` cache bug on cart reload, `FastMCP` single-use session manager lifecycle in pytest, and Starlette `/mcp` trailing-slash redirect).
+- **Runtime AI:** Genie conversational agent uses Google Gemini (`gemini-2.5-flash` by default) exclusively via tool calling over the authenticated `/mcp` endpoint. All safety guardrails and confirmation checks are enforced deterministically in Python backend code.
