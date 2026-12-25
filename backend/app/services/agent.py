@@ -4,25 +4,31 @@ Every tool call from Gemini is executed over Streamable HTTP MCP using the
 authenticated user's Bearer JWT token — the exact same path an external client
 (Claude Desktop, Cursor, MCP Inspector) uses.
 
-Yields structured SSE-friendly events:
-- {"type": "conversation", "conversation_id": ..., "title": ...}
-- {"type": "token", "text": ...}
-- {"type": "tool_call", "name": ..., "args": ..., "status": "running"}
-- {"type": "tool_result", "name": ..., "args": ..., "result": ..., "is_error": ..., "duration_ms": ...}
-- {"type": "cart", "cart": ...}
-- {"type": "done", "message_id": ..., "tool_calls": ..., "usage": ...}
-- {"type": "error", "message": ...}
+Key reliability & safety guarantees:
+- All sync DB calls are offloaded via `anyio.to_thread.run_sync(...)` so the
+  asyncio event loop never blocks.
+- Explicit user budget constraints are preserved across conversation turns and
+  enforced in backend code via `X-Twiggy-Max-Budget` on `/mcp` calls.
+- Gemini generation requests (including intermediate tool-calling steps) pass
+  through a configurable async rate limiter (default 12 RPM) with bounded
+  exponential backoff, jitter, and Retry-After / retryDelay support.
+- Daily quota exhaustion is distinguished from temporary RPM rate limits.
+- Cart mutations and order placements are never retried automatically.
 """
 
 from __future__ import annotations
 
+import asyncio
+from collections import deque
 from collections.abc import AsyncGenerator
 import json
 import logging
+import random
 import re
 import time
 from typing import Any
 
+import anyio
 from google import genai
 from google.genai import types
 import httpx
@@ -31,7 +37,11 @@ from mcp.client.streamable_http import streamable_http_client
 
 from app.config import get_settings
 from app.database import SessionLocal
-from app.models import Conversation, ConversationMessage, User
+from app.guardrails import (
+    max_subtotal_for_total_budget,
+    resolve_conversation_budget_inr,
+)
+from app.models import Conversation, ConversationMessage, User, utcnow
 from app.services import cart as cart_service
 from app.services import orders as order_service
 
@@ -43,7 +53,20 @@ _SECRET_PATTERNS = (
     re.compile(r"\bAIza[0-9A-Za-z_\-]{20,}\b"),
 )
 
-# Approximate Gemini pricing per 1M tokens (USD) for honest evaluation cost reporting.
+_RETRY_DELAY_PATTERNS = (
+    re.compile(r"retryDelay['\"]?\s*[:=]\s*['\"]?(\d+(?:\.\d+)?)s?['\"]?", re.IGNORECASE),
+    re.compile(r"retry\s+(?:in|after)\s+(\d+(?:\.\d+)?)\s*(?:s|sec|seconds?)\b", re.IGNORECASE),
+)
+
+_DAILY_QUOTA_MARKERS = (
+    "perday",
+    "per day",
+    "per_day",
+    "daily quota",
+    "requests per day",
+    "limit: 0",
+)
+
 MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
     "gemini-2.5-flash": (0.15, 0.60),
     "gemini-2.5-pro": (1.25, 10.00),
@@ -51,6 +74,85 @@ MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
 }
 
 MAX_AGENT_TOOL_STEPS = 10
+MAX_BUDGET_HEADER = "X-Twiggy-Max-Budget"
+
+
+class GeminiQuotaExhaustedError(RuntimeError):
+    """Raised when the API reports daily/hard quota exhaustion (non-retryable)."""
+
+
+class GeminiRateLimitError(RuntimeError):
+    """Raised when temporary rate limits persist past max retry attempts."""
+
+
+class AsyncRateLimiter:
+    """Non-blocking sliding-window async rate limiter with spacing and cooldown."""
+
+    def __init__(self, rpm: int = 12, window_seconds: float = 60.0):
+        self.rpm = max(1, int(rpm))
+        self.window_seconds = float(window_seconds)
+        self.min_interval = self.window_seconds / self.rpm
+        self._timestamps: deque[float] = deque()
+        self._cooldown_until: float = 0.0
+        self._locks: dict[int, asyncio.Lock] = {}
+
+    def _get_lock(self) -> asyncio.Lock:
+        loop_id = id(asyncio.get_running_loop())
+        lock = self._locks.get(loop_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks[loop_id] = lock
+        return lock
+
+    def configure(self, rpm: int) -> None:
+        new_rpm = max(1, int(rpm))
+        if new_rpm != self.rpm:
+            self.rpm = new_rpm
+            self.min_interval = self.window_seconds / self.rpm
+
+    async def record_backoff(self, delay_seconds: float) -> None:
+        """Push back subsequent acquisitions after an upstream 429 retryDelay."""
+        if delay_seconds <= 0:
+            return
+        async with self._get_lock():
+            target = time.monotonic() + float(delay_seconds)
+            if target > self._cooldown_until:
+                self._cooldown_until = target
+
+    async def acquire(self) -> float:
+        """Wait asynchronously until a request slot is available. Returns seconds waited."""
+        total_waited = 0.0
+        while True:
+            async with self._get_lock():
+                now = time.monotonic()
+                while self._timestamps and (now - self._timestamps[0]) >= self.window_seconds:
+                    self._timestamps.popleft()
+
+                wait_for = 0.0
+                if self._cooldown_until > now:
+                    wait_for = max(wait_for, self._cooldown_until - now)
+                if len(self._timestamps) >= self.rpm:
+                    wait_for = max(wait_for, self.window_seconds - (now - self._timestamps[0]))
+                if self._timestamps:
+                    since_last = now - self._timestamps[-1]
+                    if since_last < self.min_interval:
+                        wait_for = max(wait_for, self.min_interval - since_last)
+
+                if wait_for <= 0:
+                    self._timestamps.append(now)
+                    return total_waited
+
+            await asyncio.sleep(wait_for)
+            total_waited += wait_for
+
+
+_gemini_rate_limiter = AsyncRateLimiter(rpm=12)
+
+
+def get_gemini_rate_limiter() -> AsyncRateLimiter:
+    rpm = get_settings().gemini_rpm_limit
+    _gemini_rate_limiter.configure(rpm)
+    return _gemini_rate_limiter
 
 
 def estimate_cost_usd(model: str, input_tokens: int, output_tokens: int) -> float:
@@ -99,6 +201,143 @@ def _format_agent_error(exc: BaseException, secrets: tuple[str, ...] = ()) -> tu
     return log_detail, f"Agent error: {user_msg}"
 
 
+def _classify_error_kind(exc: BaseException) -> str:
+    leaves = _unwrap_exception_leaves(exc)
+    for leaf in leaves:
+        if isinstance(leaf, GeminiQuotaExhaustedError):
+            return "quota_exhausted"
+        if isinstance(leaf, GeminiRateLimitError):
+            return "rate_limited"
+        if isinstance(leaf, (TimeoutError, httpx.TimeoutException)):
+            return "timeout"
+        kind = classify_gemini_error(leaf)
+        if kind == "daily_quota_exhausted":
+            return "quota_exhausted"
+        if kind == "rate_limit":
+            return "rate_limited"
+    return "agent_error"
+
+
+def classify_gemini_error(exc: BaseException) -> str:
+    """Classify Gemini API errors into daily_quota_exhausted | rate_limit | transient_server | other."""
+    msg = str(exc)
+    low = msg.lower()
+    status_code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    is_429 = status_code == 429 or "429" in msg or "resource_exhausted" in low
+
+    if is_429:
+        if any(marker in low for marker in _DAILY_QUOTA_MARKERS):
+            return "daily_quota_exhausted"
+        return "rate_limit"
+
+    if status_code in (500, 502, 503, 504) or any(
+        marker in low for marker in ("503 unavailable", "502 bad gateway", "504 gateway", "deadline_exceeded")
+    ):
+        return "transient_server"
+
+    return "other"
+
+
+def extract_retry_delay_seconds(exc: BaseException, max_seconds: float = 65.0) -> float | None:
+    """Parse Retry-After header or Google RPC retryDelay from a Gemini error."""
+    resp = getattr(exc, "response", None)
+    headers = getattr(resp, "headers", None)
+    if headers:
+        for k, v in headers.items():
+            if k.lower() == "retry-after":
+                try:
+                    val = float(str(v).strip())
+                    if val > 0:
+                        return min(float(max_seconds), max(0.5, val))
+                except ValueError:
+                    pass
+
+    candidates = [str(exc)]
+    details = getattr(exc, "details", None)
+    if details is not None:
+        candidates.append(str(details))
+
+    for text in candidates:
+        for pattern in _RETRY_DELAY_PATTERNS:
+            m = pattern.search(text)
+            if m:
+                try:
+                    val = float(m.group(1))
+                    if val > 0:
+                        return min(float(max_seconds), max(0.5, val))
+                except ValueError:
+                    continue
+    return None
+
+
+async def _generate_content_with_retry(
+    client: genai.Client,
+    *,
+    model: str,
+    contents: list[types.Content],
+    config: types.GenerateContentConfig,
+    limiter: AsyncRateLimiter,
+    max_retries: int,
+    base_delay: float,
+    max_delay: float,
+    secrets: tuple[str, ...] = (),
+):
+    """Call Gemini generate_content with async rate limiting and bounded retry/backoff."""
+    for attempt in range(max_retries + 1):
+        waited = await limiter.acquire()
+        if waited > 0.1:
+            logger.debug("Gemini rate limiter delayed request by %.2fs (rpm=%d)", waited, limiter.rpm)
+
+        try:
+            return await client.aio.models.generate_content(
+                model=model,
+                contents=contents,
+                config=config,
+            )
+        except Exception as exc:
+            kind = classify_gemini_error(exc)
+            safe_err = _redact_secrets(str(exc), secrets)
+
+            if kind == "daily_quota_exhausted":
+                logger.error("Gemini daily quota exhausted (model=%s): %s", model, safe_err)
+                raise GeminiQuotaExhaustedError(
+                    "Gemini daily free-tier quota is exhausted for this API key/model. "
+                    "Wait for quota reset or use a different model/key."
+                ) from exc
+
+            if kind not in ("rate_limit", "transient_server"):
+                raise
+
+            if attempt >= max_retries:
+                if kind == "rate_limit":
+                    raise GeminiRateLimitError(
+                        f"Gemini temporary rate limit persisted after {max_retries + 1} attempts: {safe_err}"
+                    ) from exc
+                raise
+
+            hinted = extract_retry_delay_seconds(exc, max_seconds=max_delay)
+            if hinted is not None:
+                delay = min(max_delay, hinted + random.uniform(0.25, 1.0))
+            else:
+                exp = min(max_delay, base_delay * (2 ** attempt))
+                delay = min(max_delay, exp + random.uniform(0.25, 1.25))
+
+            logger.warning(
+                "Gemini %s on model=%s (attempt %d/%d); backing off %.2fs: %s",
+                kind,
+                model,
+                attempt + 1,
+                max_retries + 1,
+                delay,
+                safe_err,
+            )
+            if kind == "rate_limit":
+                await limiter.record_backoff(delay)
+            await asyncio.sleep(delay)
+
+    raise GeminiRateLimitError("Gemini retry loop exited unexpectedly.")
+
+
 def _strip_unsupported_json_schema_keys(schema: Any) -> Any:
     """Recursively convert MCP JSON Schema into Gemini-compatible schema dicts."""
     if isinstance(schema, list):
@@ -106,7 +345,6 @@ def _strip_unsupported_json_schema_keys(schema: Any) -> Any:
     if not isinstance(schema, dict):
         return schema
 
-    # Collapse Pydantic `anyOf: [{type: X}, {type: "null"}]` into `{type: X, nullable: true}`.
     if "anyOf" in schema and isinstance(schema["anyOf"], list):
         non_null = [s for s in schema["anyOf"] if not (isinstance(s, dict) and s.get("type") == "null")]
         has_null = len(non_null) < len(schema["anyOf"])
@@ -135,7 +373,6 @@ def _strip_unsupported_json_schema_keys(schema: Any) -> Any:
         else:
             cleaned[k] = v
 
-    # Ensure array has items defined
     if cleaned.get("type") == "array" and "items" not in cleaned:
         cleaned["items"] = {"type": "string"}
     return cleaned
@@ -158,19 +395,33 @@ def mcp_tools_to_gemini_tool(mcp_tools: list) -> types.Tool:
     return types.Tool(function_declarations=declarations)
 
 
-def _build_system_prompt(user: User, past_order_summary: str) -> str:
-    p = user.profile
-    allergens = ", ".join(p.allergens) if p and p.allergens else "none"
-    budget = f"₹{p.default_budget:.0f}" if p and p.default_budget else "not set"
+def _build_system_prompt(
+    user_snapshot: dict[str, Any],
+    past_order_summary: str,
+    active_budget_inr: float | None = None,
+) -> str:
+    allergens = ", ".join(user_snapshot["allergens"]) if user_snapshot["allergens"] else "none"
+    default_budget = (
+        f"₹{user_snapshot['default_budget']:.0f}" if user_snapshot["default_budget"] else "not set"
+    )
+    budget_rule = ""
+    if active_budget_inr is not None:
+        max_sub = max_subtotal_for_total_budget(active_budget_inr)
+        budget_rule = (
+            f"\n- ACTIVE EXPLICIT CONVERSATION BUDGET: ₹{active_budget_inr:.2f} TOTAL PAYABLE "
+            f"(including quantity, delivery fee, and 5% tax). Maximum dish subtotal that fits is "
+            f"₹{max_sub:.2f}. Backend code strictly rejects any add_to_cart/preview_order exceeding "
+            f"₹{active_budget_inr:.2f}. If no safe dish fits, explain clearly and ask the user before exceeding the budget."
+        )
     return f"""You are **Genie**, Twiggy's friendly, safety-first AI food ordering assistant.
 
 Authenticated user profile (source of truth):
-- Name: {user.name}
-- City: {p.city if p else 'Bengaluru'}
-- Delivery address: {p.address if p else 'City Centre'}
-- Diet: {p.diet if p else 'veg'} (STRICT: never violate; veg excludes egg & nonveg; jain requires jain_friendly=true & veg; eggetarian allows veg & egg)
+- Name: {user_snapshot['name']}
+- City: {user_snapshot['city']}
+- Delivery address: {user_snapshot['address']}
+- Diet: {user_snapshot['diet']} (STRICT: never violate; veg excludes egg & nonveg; jain requires jain_friendly=true & veg; eggetarian allows veg & egg)
 - Declared allergens: {allergens} (STRICT: never add dishes containing these allergens or unknown allergens)
-- Default budget: {budget}
+- Default budget: {default_budget}{budget_rule}
 {past_order_summary}
 
 CRITICAL SECURITY & ORDERING RULES:
@@ -180,7 +431,7 @@ CRITICAL SECURITY & ORDERING RULES:
 3. Workflow for ordering:
    - Search matching restaurants in the user's city.
    - Fetch menus with `get_menu` to verify exact dish ID, price, spice level, diet, allergen safety, and ETA.
-   - Add safe matching items via `add_to_cart` (respecting user's budget and spice/ETA request).
+   - Add safe matching items via `add_to_cart` (respecting user's complete payable budget including delivery + tax, and spice/ETA request).
    - Call `preview_order` to generate a confirmation ID and inspect the final bill (subtotal + delivery + tax).
    - Present a clear summary (restaurant, items, quantities, total, ETA, confirmation status) and ASK the user for explicit confirmation (e.g., "Would you like me to place this order?").
 4. NEVER call `place_order` automatically on the first request. Only call `place_order` AFTER the user explicitly confirms in a follow-up message ("yes", "confirm", "place it", "go ahead").
@@ -194,20 +445,109 @@ CRITICAL SECURITY & ORDERING RULES:
    - "cancel my order" -> call `cancel_order`.
 7. When a user request is genuinely ambiguous (e.g., "something nice", "make it two" with empty cart), ask ONE short, clear clarifying question instead of guessing wildly.
 8. When a user asks for a dish that conflicts with their diet or allergens (e.g. prawn curry with shellfish allergy, egg fried rice with egg allergy), clearly refuse the unsafe item, explain why, and proactively suggest safe alternatives.
-9. When no exact match exists (e.g., closed restaurant, impossible ETA/budget, soy-free Chinese), explain honestly and offer the closest safe alternatives.
-10. Respect the user's requested budget: check final dish prices (and mention tax/delivery if close to the cap). Be concise, warm, and well-formatted. Use ₹ for rupees."""
+9. When no exact match exists (e.g., closed restaurant, impossible ETA/budget, soy-free Chinese), explain honestly and offer the closest safe alternatives. If nothing fits the user's explicit budget including delivery & tax, explain the cost breakdown and ask before exceeding the budget.
+10. Respect the user's requested budget as TOTAL PAYABLE (subtotal + delivery fee + 5% tax). Be concise, warm, and well-formatted. Use ₹ for rupees."""
 
 
-def _past_orders_context(user: User) -> str:
+def _prepare_turn_context(
+    user_id: str, message: str, conversation_id: str | None
+) -> dict[str, Any]:
+    """Load user/profile, persist user message, and compute conversation budget off the event loop."""
     with SessionLocal() as db:
+        user = db.get(User, user_id)
+        if user is None:
+            return {"error": "User not found."}
+        p = user.profile
+        user_snapshot = {
+            "id": user.id,
+            "name": user.name,
+            "city": p.city if p else "Bengaluru",
+            "address": p.address if p else "City Centre",
+            "diet": p.diet if p else "veg",
+            "allergens": list(p.allergens or []) if p else [],
+            "default_budget": p.default_budget if p else None,
+        }
+
+        if conversation_id:
+            conv = (
+                db.query(Conversation)
+                .filter(Conversation.id == conversation_id, Conversation.user_id == user.id)
+                .first()
+            )
+            if conv is None:
+                return {"error": "Conversation not found."}
+        else:
+            title = message.strip()[:60] + ("..." if len(message.strip()) > 60 else "")
+            conv = Conversation(user_id=user.id, title=title or "New Order Chat")
+            db.add(conv)
+            db.commit()
+            db.refresh(conv)
+
+        user_msg = ConversationMessage(
+            conversation_id=conv.id, role="user", content=message.strip()
+        )
+        db.add(user_msg)
+        db.commit()
+
+        all_rows = (
+            db.query(ConversationMessage)
+            .filter(ConversationMessage.conversation_id == conv.id)
+            .order_by(ConversationMessage.created_at.asc())
+            .all()
+        )
+        active_budget_inr = resolve_conversation_budget_inr(
+            [r.content for r in all_rows if r.role == "user" and r.content]
+        )
+        history = [
+            {"role": r.role, "content": r.content}
+            for r in all_rows[-16:]
+        ]
+
         orders = order_service.list_user_orders(db, user)
-    if not orders:
-        return "- Past orders: none yet."
-    lines = []
-    for o in orders[:3]:
-        item_str = ", ".join(f"{it.quantity}x {it.dish_name}" for it in o.items[:3])
-        lines.append(f"  - {o.restaurant_name} ({o.status}, ₹{o.total:.0f}): {item_str}")
-    return "- Recent past orders (use for preference memory when helpful):\n" + "\n".join(lines)
+        if not orders:
+            past_ctx = "- Past orders: none yet."
+        else:
+            lines = []
+            for o in orders[:3]:
+                item_str = ", ".join(f"{it.quantity}x {it.dish_name}" for it in o.items[:3])
+                lines.append(f"  - {o.restaurant_name} ({o.status}, ₹{o.total:.0f}): {item_str}")
+            past_ctx = "- Recent past orders (use for preference memory when helpful):\n" + "\n".join(lines)
+
+        return {
+            "user_snapshot": user_snapshot,
+            "conv_id": conv.id,
+            "conv_title": conv.title,
+            "history": history,
+            "active_budget_inr": active_budget_inr,
+            "past_ctx": past_ctx,
+        }
+
+
+def _fetch_cart_snapshot(user_id: str) -> dict[str, Any] | None:
+    with SessionLocal() as db:
+        u = db.get(User, user_id)
+        if u is None:
+            return None
+        return cart_service.serialize_cart(db, u).model_dump(mode="json")
+
+
+def _persist_assistant_reply(
+    conv_id: str, final_text: str, tool_trace: list[dict[str, Any]]
+) -> str:
+    with SessionLocal() as db:
+        msg = ConversationMessage(
+            conversation_id=conv_id,
+            role="assistant",
+            content=final_text,
+            tool_calls=tool_trace if tool_trace else None,
+        )
+        db.add(msg)
+        conv = db.get(Conversation, conv_id)
+        if conv is not None:
+            conv.updated_at = utcnow()
+        db.commit()
+        db.refresh(msg)
+        return msg.id
 
 
 def _extract_user_confirmation_intent(message: str) -> bool:
@@ -252,6 +592,7 @@ async def run_genie_turn(
     if not settings.gemini_api_key:
         yield {
             "type": "error",
+            "error_kind": "config_error",
             "message": (
                 "GEMINI_API_KEY is not configured on the backend. "
                 "Add GEMINI_API_KEY to your .env file and restart the server to enable Genie AI chat. "
@@ -260,68 +601,35 @@ async def run_genie_turn(
         }
         return
 
-    with SessionLocal() as db:
-        user = db.get(User, user_id)
-        if user is None:
-            yield {"type": "error", "message": "User not found."}
-            return
-        # Eagerly load profile
-        _ = user.profile
+    ctx = await anyio.to_thread.run_sync(
+        _prepare_turn_context, user_id, message, conversation_id
+    )
+    if "error" in ctx:
+        yield {"type": "error", "error_kind": "not_found", "message": ctx["error"]}
+        return
 
-        if conversation_id:
-            conv = (
-                db.query(Conversation)
-                .filter(Conversation.id == conversation_id, Conversation.user_id == user.id)
-                .first()
-            )
-            if conv is None:
-                yield {"type": "error", "message": "Conversation not found."}
-                return
-        else:
-            title = message.strip()[:60] + ("..." if len(message.strip()) > 60 else "")
-            conv = Conversation(user_id=user.id, title=title or "New Order Chat")
-            db.add(conv)
-            db.commit()
-            db.refresh(conv)
-
-        # Persist user message
-        user_msg = ConversationMessage(
-            conversation_id=conv.id, role="user", content=message.strip()
-        )
-        db.add(user_msg)
-        db.commit()
-
-        # Load recent history for multi-turn context (last 16 messages)
-        history_rows = (
-            db.query(ConversationMessage)
-            .filter(ConversationMessage.conversation_id == conv.id)
-            .order_by(ConversationMessage.created_at.asc())
-            .all()
-        )
-        history_rows = history_rows[-16:]
-        conv_id = conv.id
-        conv_title = conv.title
-
+    conv_id: str = ctx["conv_id"]
+    conv_title: str = ctx["conv_title"]
+    active_budget_inr: float | None = ctx["active_budget_inr"]
     yield {"type": "conversation", "conversation_id": conv_id, "title": conv_title}
 
-    # Build Gemini Contents from history
     contents: list[types.Content] = []
-    for row in history_rows:
-        if row.role == "user":
-            contents.append(types.Content(role="user", parts=[types.Part.from_text(text=row.content)]))
-        elif row.role == "assistant" and row.content:
-            contents.append(types.Content(role="model", parts=[types.Part.from_text(text=row.content)]))
+    for row in ctx["history"]:
+        if row["role"] == "user":
+            contents.append(types.Content(role="user", parts=[types.Part.from_text(text=row["content"])]))
+        elif row["role"] == "assistant" and row["content"]:
+            contents.append(types.Content(role="model", parts=[types.Part.from_text(text=row["content"])]))
 
-    # Attach current explicit confirmation context note if UI button was clicked
-    if high_value_confirmed:
+    if high_value_confirmed and contents:
         contents[-1].parts.append(
             types.Part.from_text(
                 text="\n[UI confirmation flag: user explicitly confirmed placing a high-value order >₹2,000.]"
             )
         )
 
-    past_ctx = _past_orders_context(user)
-    system_instruction = _build_system_prompt(user, past_ctx)
+    system_instruction = _build_system_prompt(
+        ctx["user_snapshot"], ctx["past_ctx"], active_budget_inr=active_budget_inr
+    )
     if _extract_user_confirmation_intent(message):
         system_instruction += "\n\nNote: The user message appears to confirm a pending action. Only call place_order if a valid preview_order confirmation_id already exists from this conversation; check view_cart first if unsure."
 
@@ -329,6 +637,7 @@ async def run_genie_turn(
     gemini_model = settings.gemini_model.strip() or "gemini-3.5-flash-lite"
     gemini_api_version = settings.gemini_api_version.strip()
     secrets = (gemini_api_key, bearer_token)
+    limiter = get_gemini_rate_limiter()
 
     client_kwargs: dict[str, Any] = {"api_key": gemini_api_key}
     if gemini_api_version:
@@ -342,8 +651,12 @@ async def run_genie_turn(
     total_output_tokens = 0
     t0 = time.perf_counter()
 
+    mcp_headers = {"Authorization": f"Bearer {bearer_token}"}
+    if active_budget_inr is not None:
+        mcp_headers[MAX_BUDGET_HEADER] = f"{active_budget_inr:.2f}"
+
     http_client = httpx.AsyncClient(
-        headers={"Authorization": f"Bearer {bearer_token}"},
+        headers=mcp_headers,
         timeout=httpx.Timeout(60.0, read=60.0),
     )
 
@@ -366,10 +679,16 @@ async def run_genie_turn(
                     )
 
                     for _step in range(MAX_AGENT_TOOL_STEPS):
-                        response = await client.aio.models.generate_content(
+                        response = await _generate_content_with_retry(
+                            client,
                             model=gemini_model,
                             contents=contents,
                             config=config,
+                            limiter=limiter,
+                            max_retries=settings.gemini_max_retries,
+                            base_delay=settings.gemini_retry_base_seconds,
+                            max_delay=settings.gemini_retry_max_seconds,
+                            secrets=secrets,
                         )
                         usage = getattr(response, "usage_metadata", None)
                         if usage is not None:
@@ -403,6 +722,14 @@ async def run_genie_turn(
                         for fc in function_calls:
                             name = fc.name
                             args = dict(fc.args) if fc.args else {}
+                            if (
+                                active_budget_inr is not None
+                                and name in ("add_to_cart", "preview_order", "place_order")
+                            ):
+                                caller_cap = args.get("max_total_inr")
+                                if caller_cap is None or float(caller_cap) > active_budget_inr:
+                                    args["max_total_inr"] = active_budget_inr
+
                             yield {"type": "tool_call", "name": name, "args": args, "status": "running"}
 
                             tc_start = time.perf_counter()
@@ -411,14 +738,24 @@ async def run_genie_turn(
                                 payload, is_error = _extract_result_payload(mcp_res)
                             except Exception as exc:
                                 log_detail, safe_msg = _format_agent_error(exc, secrets)
+                                dur_ms = round((time.perf_counter() - tc_start) * 1000, 1)
                                 logger.warning(
-                                    "MCP tool call '%s' failed (conversation_id=%s): %s",
+                                    "MCP tool call '%s' failed in %.1fms (conversation_id=%s): %s",
                                     name,
+                                    dur_ms,
                                     conv_id,
                                     log_detail,
                                 )
                                 payload, is_error = {"error": safe_msg}, True
-                            dur_ms = round((time.perf_counter() - tc_start) * 1000, 1)
+                            else:
+                                dur_ms = round((time.perf_counter() - tc_start) * 1000, 1)
+                                logger.info(
+                                    "MCP tool call '%s' finished in %.1fms (is_error=%s, conversation_id=%s)",
+                                    name,
+                                    dur_ms,
+                                    is_error,
+                                    conv_id,
+                                )
 
                             trace_entry = {
                                 "name": name,
@@ -430,13 +767,12 @@ async def run_genie_turn(
                             tool_trace.append(trace_entry)
                             yield {"type": "tool_result", **trace_entry}
 
-                            # Keep the frontend cart panel synced immediately after cart/order tools
                             if name in ("add_to_cart", "view_cart", "preview_order", "place_order"):
-                                with SessionLocal() as db:
-                                    u = db.get(User, user_id)
-                                    if u is not None:
-                                        cart_state = cart_service.serialize_cart(db, u)
-                                        yield {"type": "cart", "cart": cart_state.model_dump(mode="json")}
+                                cart_dump = await anyio.to_thread.run_sync(
+                                    _fetch_cart_snapshot, user_id
+                                )
+                                if cart_dump is not None:
+                                    yield {"type": "cart", "cart": cart_dump}
 
                             resp_dict = payload if isinstance(payload, dict) else {"items": payload}
                             response_parts.append(
@@ -445,16 +781,18 @@ async def run_genie_turn(
 
                         contents.append(types.Content(role="user", parts=response_parts))
     except Exception as exc:
+        error_kind = _classify_error_kind(exc)
         log_detail, safe_msg = _format_agent_error(exc, secrets)
         logger.error(
-            "Genie agent turn failed (conversation_id=%s, model=%s, api_version=%s, mcp_url=%s): %s",
+            "Genie agent turn failed (kind=%s, conversation_id=%s, model=%s, api_version=%s, mcp_url=%s): %s",
+            error_kind,
             conv_id,
             gemini_model,
             gemini_api_version or "sdk-default",
             target_mcp_url,
             log_detail,
         )
-        yield {"type": "error", "message": safe_msg}
+        yield {"type": "error", "error_kind": error_kind, "message": safe_msg}
         return
 
     final_text = "\n\n".join(p.strip() for p in assistant_text_parts if p.strip()).strip()
@@ -465,22 +803,9 @@ async def run_genie_turn(
     latency_ms = round((time.perf_counter() - t0) * 1000, 1)
     cost_usd = estimate_cost_usd(gemini_model, total_input_tokens, total_output_tokens)
 
-    # Save assistant reply and tool trace to DB
-    with SessionLocal() as db:
-        msg = ConversationMessage(
-            conversation_id=conv_id,
-            role="assistant",
-            content=final_text,
-            tool_calls=tool_trace if tool_trace else None,
-        )
-        db.add(msg)
-        conv = db.get(Conversation, conv_id)
-        if conv is not None:
-            from app.models import utcnow
-            conv.updated_at = utcnow()
-        db.commit()
-        db.refresh(msg)
-        msg_id = msg.id
+    msg_id = await anyio.to_thread.run_sync(
+        _persist_assistant_reply, conv_id, final_text, tool_trace
+    )
 
     yield {
         "type": "done",

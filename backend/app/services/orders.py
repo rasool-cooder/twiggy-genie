@@ -13,6 +13,7 @@ from app.config import get_settings
 from app.guardrails import (
     GuardrailViolation,
     check_allergen_guardrail,
+    check_budget_guardrail,
     check_diet_guardrail,
     check_restaurant_open,
     requires_high_value_confirmation,
@@ -110,7 +111,12 @@ def _validate_cart_items_and_compute(
     return restaurant, list(cart.items), subtotal, delivery_fee, tax, total, dist_km, eta_minutes
 
 
-def preview_order(db: Session, user: User) -> OrderPreviewOutput:
+def preview_order(
+    db: Session,
+    user: User,
+    *,
+    max_total_inr: float | None = None,
+) -> OrderPreviewOutput:
     """Step 1 of two-step confirmation: validate cart and issue confirmation ID."""
     settings = get_settings()
     cart = get_or_create_cart(db, user)
@@ -126,6 +132,15 @@ def preview_order(db: Session, user: User) -> OrderPreviewOutput:
     restaurant, items, subtotal, delivery_fee, tax, total, dist_km, eta_minutes = (
         _validate_cart_items_and_compute(db, user, cart)
     )
+    if max_total_inr is not None:
+        check_budget_guardrail(
+            total,
+            max_total_inr,
+            subtotal=subtotal,
+            delivery_fee=delivery_fee,
+            tax=tax,
+            context_label="order preview",
+        )
 
     cart_hash = compute_cart_hash(items)
     high_value = requires_high_value_confirmation(total)
@@ -223,6 +238,8 @@ def place_order(
     user: User,
     confirmation_id: str,
     high_value_confirmed: bool = False,
+    *,
+    max_total_inr: float | None = None,
 ) -> OrderOut:
     """Step 2 of two-step confirmation: atomically validate confirmation and create order."""
     if not confirmation_id or not confirmation_id.strip():
@@ -294,6 +311,15 @@ def place_order(
         restaurant, items, subtotal, delivery_fee, tax, total, _dist, eta_minutes = (
             _validate_cart_items_and_compute(db, user, cart)
         )
+        if max_total_inr is not None:
+            check_budget_guardrail(
+                total,
+                max_total_inr,
+                subtotal=subtotal,
+                delivery_fee=delivery_fee,
+                tax=tax,
+                context_label="order",
+            )
 
         if restaurant.id != conf.restaurant_id:
             raise OrderError(

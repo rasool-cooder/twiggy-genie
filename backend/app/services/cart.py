@@ -10,6 +10,7 @@ from app.config import get_settings
 from app.guardrails import (
     GuardrailViolation,
     check_allergen_guardrail,
+    check_budget_guardrail,
     check_diet_guardrail,
     check_restaurant_open,
     requires_high_value_confirmation,
@@ -180,9 +181,14 @@ def serialize_cart(db: Session, user: User, cart: Cart | None = None) -> CartOut
 
 
 def add_to_cart(
-    db: Session, user: User, dish_id: str, quantity: int = 1
+    db: Session,
+    user: User,
+    dish_id: str,
+    quantity: int = 1,
+    *,
+    max_total_inr: float | None = None,
 ) -> CartOut:
-    """Validate guardrails and add a dish to the authenticated user's cart."""
+    """Validate guardrails (including optional explicit budget cap) and add a dish to the cart."""
     if quantity < 1 or quantity > 50:
         raise CartError("INVALID_QUANTITY", "Quantity must be between 1 and 50.")
 
@@ -216,16 +222,36 @@ def add_to_cart(
             f"Clear the cart before adding items from '{restaurant.name}' ({restaurant.id}).",
         )
 
-    cart.restaurant_id = restaurant.id
     existing_item = (
         db.query(CartItem)
         .filter(CartItem.cart_id == cart.id, CartItem.dish_id == dish.id)
         .first()
     )
+    new_qty = quantity if existing_item is None else min(50, existing_item.quantity + quantity)
+
+    # Calculate complete payable total (existing items + new qty + delivery + tax) BEFORE mutating cart.
+    if max_total_inr is not None:
+        projected_subtotal = 0.0
+        for ci in cart.items:
+            if ci.dish_id == dish.id:
+                continue
+            projected_subtotal += round(float(ci.dish.price) * ci.quantity, 2)
+        projected_subtotal = round(projected_subtotal + round(float(dish.price) * new_qty, 2), 2)
+        proj_fee, proj_tax, proj_total = compute_totals(projected_subtotal)
+        check_budget_guardrail(
+            proj_total,
+            max_total_inr,
+            subtotal=projected_subtotal,
+            delivery_fee=proj_fee,
+            tax=proj_tax,
+            context_label=f"cart with {new_qty}x '{dish.name}'",
+        )
+
+    cart.restaurant_id = restaurant.id
     if existing_item is None:
-        db.add(CartItem(cart_id=cart.id, dish_id=dish.id, quantity=quantity))
+        db.add(CartItem(cart_id=cart.id, dish_id=dish.id, quantity=new_qty))
     else:
-        existing_item.quantity = min(50, existing_item.quantity + quantity)
+        existing_item.quantity = new_qty
 
     cart.version += 1
     invalidate_cart_confirmations(db, cart.id)
@@ -234,7 +260,12 @@ def add_to_cart(
 
 
 def update_cart_item(
-    db: Session, user: User, dish_id: str, quantity: int
+    db: Session,
+    user: User,
+    dish_id: str,
+    quantity: int,
+    *,
+    max_total_inr: float | None = None,
 ) -> CartOut:
     """Update quantity of a dish in cart (quantity=0 removes it)."""
     cart = get_or_create_cart(db, user)
@@ -262,6 +293,24 @@ def update_cart_item(
         profile = user.profile
         check_diet_guardrail(dish.name, dish.veg_type, dish.jain_friendly, profile.diet if profile else "veg")
         check_allergen_guardrail(dish.name, dish.allergens, profile.allergens if profile else [])
+
+        if max_total_inr is not None:
+            projected_subtotal = 0.0
+            for ci in cart.items:
+                if ci.dish_id == dish.id:
+                    continue
+                projected_subtotal += round(float(ci.dish.price) * ci.quantity, 2)
+            projected_subtotal = round(projected_subtotal + round(float(dish.price) * quantity, 2), 2)
+            proj_fee, proj_tax, proj_total = compute_totals(projected_subtotal)
+            check_budget_guardrail(
+                proj_total,
+                max_total_inr,
+                subtotal=projected_subtotal,
+                delivery_fee=proj_fee,
+                tax=proj_tax,
+                context_label=f"cart with {quantity}x '{dish.name}'",
+            )
+
         existing_item.quantity = quantity
 
     cart.version += 1

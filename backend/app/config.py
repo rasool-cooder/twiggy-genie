@@ -75,6 +75,10 @@ class Settings(BaseSettings):
     gemini_api_key: str = ""
     gemini_model: str = "gemini-3.5-flash-lite"
     gemini_api_version: str = ""
+    gemini_rpm_limit: int = Field(default=12, ge=1, le=1000)
+    gemini_max_retries: int = Field(default=4, ge=0, le=10)
+    gemini_retry_base_seconds: float = Field(default=2.0, gt=0)
+    gemini_retry_max_seconds: float = Field(default=65.0, gt=0)
 
     # MCP Server endpoint for Genie agent
     mcp_server_url: str = Field(default_factory=_default_mcp_server_url)

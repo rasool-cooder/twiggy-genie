@@ -15,22 +15,36 @@ class Base(DeclarativeBase):
 settings = get_settings()
 
 connect_args: dict = {}
+engine_kwargs: dict = {
+    "pool_pre_ping": True,
+    "future": True,
+}
 if settings.database_url.startswith("sqlite"):
     connect_args["check_same_thread"] = False
+    connect_args["timeout"] = 30
+else:
+    connect_args["connect_timeout"] = 10
+    engine_kwargs.update(
+        pool_size=5,
+        max_overflow=10,
+        pool_timeout=30,
+        pool_recycle=300,
+    )
 
 engine = create_engine(
     settings.database_url,
     connect_args=connect_args,
-    pool_pre_ping=True,
-    future=True,
+    **engine_kwargs,
 )
 
 
 if settings.database_url.startswith("sqlite"):
     @event.listens_for(engine, "connect")
-    def _enable_sqlite_foreign_keys(dbapi_connection, connection_record) -> None:
+    def _configure_sqlite_connection(dbapi_connection, connection_record) -> None:
         cursor = dbapi_connection.cursor()
         cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.execute("PRAGMA journal_mode=WAL")
+        cursor.execute("PRAGMA busy_timeout=15000")
         cursor.close()
 
 

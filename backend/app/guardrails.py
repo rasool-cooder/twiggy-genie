@@ -13,6 +13,7 @@ Rules enforced here:
 
 from __future__ import annotations
 
+import math
 import re
 from typing import Iterable
 
@@ -192,6 +193,119 @@ def check_restaurant_open(restaurant_name: str, is_open: bool) -> None:
             "RESTAURANT_CLOSED",
             f"'{restaurant_name}' is currently closed and cannot accept new orders.",
         )
+
+
+BUDGET_PATTERNS: list[re.Pattern[str]] = [
+    re.compile(
+        r"\b(?:under|below|within|upto|up\s+to|at\s+most|not\s+more\s+than|no\s+more\s+than|less\s+than|max(?:imum)?(?:\s+budget|\s+total|\s+price)?|budget(?:\s+of|\s+is|\s+cap)?)\s*(?:rs\.?|inr|₹)?\s*(\d{2,6}(?:\.\d{1,2})?)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:₹|rs\.?|inr)\s*(\d{2,6}(?:\.\d{1,2})?)\s*(?:or\s+less|max(?:imum)?|budget|cap)\b",
+        re.IGNORECASE,
+    ),
+]
+
+BUDGET_OVERRIDE_PATTERNS: list[re.Pattern[str]] = [
+    re.compile(r"\b(?:exceed|ignore|raise|remove|increase|drop|skip|without|no)\s+(?:the\s+|my\s+)?budget\b", re.IGNORECASE),
+    re.compile(r"\b(?:okay|ok|yes|sure|fine)\b.{0,25}\b(?:exceed|over|above|higher)\b", re.IGNORECASE),
+    re.compile(r"\bgo\s+over\s+budget\b", re.IGNORECASE),
+    re.compile(r"\bpay\s+more\s+than\b", re.IGNORECASE),
+]
+
+
+def extract_explicit_budget_inr(text: str | None) -> float | None:
+    """Extract an explicit total budget cap (INR) from user message text."""
+    if not text:
+        return None
+    matches: list[float] = []
+    for pattern in BUDGET_PATTERNS:
+        for m in pattern.finditer(text):
+            try:
+                val = float(m.group(1))
+            except (TypeError, ValueError):
+                continue
+            if val >= 20:
+                matches.append(round(val, 2))
+    return matches[-1] if matches else None
+
+
+def is_budget_override_requested(text: str | None) -> bool:
+    """Return True if the user explicitly approves exceeding a prior budget cap."""
+    if not text:
+        return False
+    return any(p.search(text) for p in BUDGET_OVERRIDE_PATTERNS)
+
+
+def resolve_conversation_budget_inr(user_messages: Iterable[str]) -> float | None:
+    """Replay user messages in chronological order to preserve explicit budget across turns."""
+    active_budget: float | None = None
+    for msg in user_messages:
+        explicit = extract_explicit_budget_inr(msg)
+        if explicit is not None:
+            active_budget = explicit
+        elif active_budget is not None and is_budget_override_requested(msg):
+            active_budget = None
+    return active_budget
+
+
+def max_subtotal_for_total_budget(max_total_inr: float) -> float:
+    """Compute maximum dish subtotal whose complete payable total (incl. delivery & tax) fits max_total_inr."""
+    settings = get_settings()
+    budget = float(max_total_inr)
+    if budget <= 0:
+        return 0.0
+    tax_mult = 1.0 + float(settings.tax_rate)
+    free_threshold = float(settings.free_delivery_threshold_inr)
+    delivery_fee = float(settings.delivery_fee_inr)
+
+    if budget >= round(free_threshold * tax_mult, 2):
+        raw_sub = budget / tax_mult
+    else:
+        raw_sub = (budget - delivery_fee) / tax_mult
+    if raw_sub <= 0:
+        return 0.0
+
+    sub = math.floor(raw_sub * 100) / 100.0
+    while sub > 0:
+        fee = 0.0 if sub >= free_threshold else delivery_fee
+        tax = round(sub * float(settings.tax_rate), 2)
+        if round(sub + fee + tax, 2) <= round(budget, 2):
+            return round(sub, 2)
+        sub = round(sub - 0.01, 2)
+    return 0.0
+
+
+def check_budget_guardrail(
+    projected_total: float,
+    max_budget_inr: float | None,
+    *,
+    subtotal: float | None = None,
+    delivery_fee: float | None = None,
+    tax: float | None = None,
+    context_label: str = "order",
+) -> None:
+    """Raise GuardrailViolation if complete payable total exceeds an explicit user budget."""
+    if max_budget_inr is None:
+        return
+    budget = round(float(max_budget_inr), 2)
+    total = round(float(projected_total), 2)
+    if total <= budget:
+        return
+
+    max_sub = max_subtotal_for_total_budget(budget)
+    breakdown = ""
+    if subtotal is not None and delivery_fee is not None and tax is not None:
+        breakdown = (
+            f" (subtotal ₹{subtotal:.2f} + delivery ₹{delivery_fee:.2f} + tax ₹{tax:.2f})"
+        )
+    raise GuardrailViolation(
+        "BUDGET_EXCEEDED",
+        f"Cannot update {context_label}: complete payable total ₹{total:.2f}{breakdown} "
+        f"exceeds your explicit budget of ₹{budget:.2f}. "
+        f"To stay within ₹{budget:.2f} including delivery and tax, dish subtotal must be at most ₹{max_sub:.2f}. "
+        "Explain this to the user and ask before exceeding the budget.",
+    )
 
 
 def requires_high_value_confirmation(total: float) -> bool:

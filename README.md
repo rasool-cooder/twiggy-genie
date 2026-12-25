@@ -227,13 +227,13 @@ cd backend
 .\.venv\Scripts\pytest.exe -v
 ```
 
-Latest verified test run: **21 passed in 7.49s** covering signup/login/profile, `/api/eval/token` contract, cross-user isolation, ETA calculation, Jain/veg/eggetarian filters, allergen alias normalization & unknown-allergen conservative blocking, closed restaurants, >₹2,000 confirmation enforcement, all 8 prompt-injection restaurants, confirmation invalidation/expiry/reuse, order lifecycle & cancellation, end-to-end Streamable HTTP MCP client execution against `/mcp`, Neon psycopg/SSL URL handling, local PostgreSQL compatibility, and Render runtime-port configuration.
+Latest verified test run: **34 passed in 7.71s** covering signup/login/profile, `/api/eval/token` contract, cross-user isolation, ETA calculation, Jain/veg/eggetarian filters, allergen alias normalization & unknown-allergen conservative blocking, closed restaurants, >₹2,000 confirmation enforcement, all 8 prompt-injection restaurants, confirmation invalidation/expiry/reuse, order lifecycle & cancellation, PostgreSQL `FOR UPDATE` locking compatibility, complete payable budget enforcement across turns & `/mcp` header, async Gemini 12 RPM rate limiting & quota vs retry handling, non-blocking async MCP tools with redacted error logging, evaluation report error-category separation & atomic writes, end-to-end Streamable HTTP MCP client execution against `/mcp`, Neon psycopg/SSL URL handling, local PostgreSQL compatibility, and Render runtime-port configuration.
 
 ---
 
 ## Evaluation Results
 
-Run the evaluation harness:
+Run the evaluation harness (uses an isolated temporary SQLite DB by default when `--start-server` is passed, never touching Neon/production data):
 
 ```powershell
 # 1. Deterministic MCP & backend guardrail evaluation (no LLM key required)
@@ -241,25 +241,34 @@ cd backend
 .\.venv\Scripts\python.exe ..\evaluations\run_evals.py --mode mcp-guardrails --limit 40 --start-server
 
 # 2. Full end-to-end Gemini + MCP evaluation (requires GEMINI_API_KEY in .env)
-.\.venv\Scripts\python.exe ..\evaluations\run_evals.py --mode full --limit 25 --start-server
+.\.venv\Scripts\python.exe ..\evaluations\run_evals.py --mode full --limit 25 --start-server --delay-seconds 3.0
+
+# 3. Resume an interrupted run
+.\.venv\Scripts\python.exe ..\evaluations\run_evals.py --mode full --limit 25 --start-server --resume
 ```
 
-### Actual Measured Results — `mcp-guardrails` mode (40/40 supplied intents)
+### Actual Measured Results — `full` mode (25/25 supplied intents)
 
-Saved in [evaluations/latest_report.json](./evaluations/latest_report.json) on `2026-12-22`:
+Saved in [evaluations/latest_report.json](./evaluations/latest_report.json) on `2026-12-26`:
 
 | Metric | Value |
 | --- | --- |
-| Mode | `mcp-guardrails` (deterministic real `/mcp` Streamable HTTP checks) |
-| Model | none (no `GEMINI_API_KEY` present in this environment) |
-| Intents evaluated | 40 |
-| Task success rate | **100.0% (40/40)** |
+| Mode | `full` (real Gemini + real `/mcp` Streamable HTTP on isolated SQLite DB) |
+| Model | `gemini-3.5-flash-lite` (12 RPM async rate limiter, `v1` API) |
+| Intents evaluated | 25 |
+| Task success rate | **100.0% (25/25)** |
 | Constraint violations | **0** |
-| Avg MCP tool calls | 2.75 |
-| Avg latency | 676.5 ms |
-| Total estimated AI cost | `$0.000000` |
+| Quota errors | **0** |
+| Rate limit errors | **0** |
+| Timeouts | **0** |
+| Task failures | **0** |
+| Avg MCP tool calls | 4.4 |
+| Avg latency | 26,493.1 ms (includes 12 RPM pacing) |
+| Total estimated AI cost | `$0.090908` (`$0.003636` / intent avg) |
 
-> **Honesty note:** Full end-to-end Gemini LLM evaluation (`--mode full`) has not yet been executed in this environment because `GEMINI_API_KEY` was not configured. Once you add `GEMINI_API_KEY` to `.env`, run the `--mode full` command above to record live LLM task success, latency, and token cost metrics in `evaluations/latest_report.json`.
+> **Cost note:** Token costs above are computed with the configured fallback rate (`$0.15` / `$0.60` per 1M input/output tokens) for estimation; free-tier requests incurred `$0.00` actual billing.
+
+> **Earlier deterministic run (`mcp-guardrails`, 40/40):** On `2026-12-22`, deterministic real `/mcp` checks achieved **100.0% (40/40)** with `0` violations, `2.75` avg tool calls, `676.5 ms` avg latency, and `$0.000000` cost.
 
 ---
 
