@@ -27,7 +27,8 @@ services:
       DATABASE_URL: postgresql+psycopg://twiggy:twiggy_dev_password@db:5432/twiggy_genie
       JWT_SECRET_KEY: ${JWT_SECRET_KEY:-dev-change-me-in-production-32-chars}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
-      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-2.5-flash}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.5-flash-lite}
+      GEMINI_API_VERSION: ${GEMINI_API_VERSION:-}
       MCP_SERVER_URL: http://127.0.0.1:8000/mcp
       DATASET_DIR: /app/data/raw/twiggy_genie_v1
       CORS_ORIGINS: http://localhost:5173,http://127.0.0.1:5173

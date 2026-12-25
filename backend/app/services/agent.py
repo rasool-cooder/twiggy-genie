@@ -18,6 +18,8 @@ from __future__ import annotations
 
 from collections.abc import AsyncGenerator
 import json
+import logging
+import re
 import time
 from typing import Any
 
@@ -33,6 +35,14 @@ from app.models import Conversation, ConversationMessage, User
 from app.services import cart as cart_service
 from app.services import orders as order_service
 
+logger = logging.getLogger(__name__)
+
+_SECRET_PATTERNS = (
+    re.compile(r"(Bearer\s+)[A-Za-z0-9._\-]+", re.IGNORECASE),
+    re.compile(r"([?&](?:key|api_key|token)=)[^&\s'\"]+", re.IGNORECASE),
+    re.compile(r"\bAIza[0-9A-Za-z_\-]{20,}\b"),
+)
+
 # Approximate Gemini pricing per 1M tokens (USD) for honest evaluation cost reporting.
 MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
     "gemini-2.5-flash": (0.15, 0.60),
@@ -46,6 +56,47 @@ MAX_AGENT_TOOL_STEPS = 10
 def estimate_cost_usd(model: str, input_tokens: int, output_tokens: int) -> float:
     in_rate, out_rate = MODEL_PRICING_PER_1M.get(model, (0.15, 0.60))
     return round((input_tokens / 1_000_000) * in_rate + (output_tokens / 1_000_000) * out_rate, 6)
+
+
+def _redact_secrets(text: str, secrets: tuple[str, ...] = ()) -> str:
+    """Remove API keys, bearer tokens, and secret query parameters from text."""
+    sanitized = str(text)
+    for secret in secrets:
+        if secret and len(secret) >= 8:
+            sanitized = sanitized.replace(secret, "[REDACTED]")
+    for pattern in _SECRET_PATTERNS:
+        if pattern.groups:
+            sanitized = pattern.sub(r"\1[REDACTED]", sanitized)
+        else:
+            sanitized = pattern.sub("[REDACTED]", sanitized)
+    return sanitized
+
+
+def _unwrap_exception_leaves(exc: BaseException) -> list[BaseException]:
+    """Recursively unwrap ExceptionGroup/BaseExceptionGroup from AnyIO TaskGroup."""
+    if isinstance(exc, BaseExceptionGroup):
+        leaves: list[BaseException] = []
+        for sub in exc.exceptions:
+            leaves.extend(_unwrap_exception_leaves(sub))
+        return leaves
+    return [exc]
+
+
+def _format_agent_error(exc: BaseException, secrets: tuple[str, ...] = ()) -> tuple[str, str]:
+    """Return (sanitized_log_detail, safe_user_message) for nested TaskGroup errors."""
+    leaves = _unwrap_exception_leaves(exc)
+    detail_parts = []
+    for leaf in leaves:
+        leaf_msg = _redact_secrets(str(leaf), secrets).strip()
+        detail_parts.append(f"{type(leaf).__name__}: {leaf_msg}" if leaf_msg else type(leaf).__name__)
+    log_detail = " | ".join(detail_parts) or _redact_secrets(str(exc), secrets)
+
+    primary = leaves[0] if leaves else exc
+    primary_msg = _redact_secrets(str(primary), secrets).strip()
+    user_msg = f"{type(primary).__name__}: {primary_msg}" if primary_msg else type(primary).__name__
+    if len(leaves) > 1:
+        user_msg = f"{user_msg} (+{len(leaves) - 1} more error(s))"
+    return log_detail, f"Agent error: {user_msg}"
 
 
 def _strip_unsupported_json_schema_keys(schema: Any) -> Any:
@@ -274,7 +325,15 @@ async def run_genie_turn(
     if _extract_user_confirmation_intent(message):
         system_instruction += "\n\nNote: The user message appears to confirm a pending action. Only call place_order if a valid preview_order confirmation_id already exists from this conversation; check view_cart first if unsure."
 
-    client = genai.Client(api_key=settings.gemini_api_key)
+    gemini_api_key = settings.gemini_api_key.strip()
+    gemini_model = settings.gemini_model.strip() or "gemini-3.5-flash-lite"
+    gemini_api_version = settings.gemini_api_version.strip()
+    secrets = (gemini_api_key, bearer_token)
+
+    client_kwargs: dict[str, Any] = {"api_key": gemini_api_key}
+    if gemini_api_version:
+        client_kwargs["http_options"] = types.HttpOptions(api_version=gemini_api_version)
+    client = genai.Client(**client_kwargs)
     target_mcp_url = mcp_url or settings.mcp_server_url
 
     tool_trace: list[dict[str, Any]] = []
@@ -308,7 +367,7 @@ async def run_genie_turn(
 
                     for _step in range(MAX_AGENT_TOOL_STEPS):
                         response = await client.aio.models.generate_content(
-                            model=settings.gemini_model,
+                            model=gemini_model,
                             contents=contents,
                             config=config,
                         )
@@ -351,7 +410,14 @@ async def run_genie_turn(
                                 mcp_res = await mcp_session.call_tool(name, args)
                                 payload, is_error = _extract_result_payload(mcp_res)
                             except Exception as exc:
-                                payload, is_error = {"error": str(exc)}, True
+                                log_detail, safe_msg = _format_agent_error(exc, secrets)
+                                logger.warning(
+                                    "MCP tool call '%s' failed (conversation_id=%s): %s",
+                                    name,
+                                    conv_id,
+                                    log_detail,
+                                )
+                                payload, is_error = {"error": safe_msg}, True
                             dur_ms = round((time.perf_counter() - tc_start) * 1000, 1)
 
                             trace_entry = {
@@ -379,7 +445,16 @@ async def run_genie_turn(
 
                         contents.append(types.Content(role="user", parts=response_parts))
     except Exception as exc:
-        yield {"type": "error", "message": f"Agent error: {exc}"}
+        log_detail, safe_msg = _format_agent_error(exc, secrets)
+        logger.error(
+            "Genie agent turn failed (conversation_id=%s, model=%s, api_version=%s, mcp_url=%s): %s",
+            conv_id,
+            gemini_model,
+            gemini_api_version or "sdk-default",
+            target_mcp_url,
+            log_detail,
+        )
+        yield {"type": "error", "message": safe_msg}
         return
 
     final_text = "\n\n".join(p.strip() for p in assistant_text_parts if p.strip()).strip()
@@ -388,7 +463,7 @@ async def run_genie_turn(
         yield {"type": "token", "text": final_text}
 
     latency_ms = round((time.perf_counter() - t0) * 1000, 1)
-    cost_usd = estimate_cost_usd(settings.gemini_model, total_input_tokens, total_output_tokens)
+    cost_usd = estimate_cost_usd(gemini_model, total_input_tokens, total_output_tokens)
 
     # Save assistant reply and tool trace to DB
     with SessionLocal() as db:
@@ -413,7 +488,7 @@ async def run_genie_turn(
         "message_id": msg_id,
         "tool_calls": tool_trace,
         "usage": {
-            "model": settings.gemini_model,
+            "model": gemini_model,
             "input_tokens": total_input_tokens,
             "output_tokens": total_output_tokens,
             "estimated_cost_usd": cost_usd,

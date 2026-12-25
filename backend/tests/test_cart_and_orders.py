@@ -86,3 +86,37 @@ def test_order_lifecycle_and_cancellation_rules(client):
     )
     assert cancelled.status_code == 200
     assert cancelled.json()["status"] == "CANCELLED"
+
+
+def test_place_order_never_combines_for_update_with_outer_join(client, db_session):
+    """PostgreSQL forbids FOR UPDATE on the nullable side of an OUTER JOIN."""
+    from sqlalchemy import event
+    from sqlalchemy.dialects import postgresql
+
+    from app.models import User
+    from app.services import orders as order_service
+
+    tok = make_eval_token(client, diet="veg", allergens=[], city="Bengaluru")
+    client.post("/api/cart/items", headers=auth_headers(tok), json={"dish_id": "D0001", "quantity": 1})
+    cid = client.post("/api/orders/preview", headers=auth_headers(tok)).json()["confirmation_id"]
+    me = client.get("/api/auth/me", headers=auth_headers(tok)).json()
+    user = db_session.get(User, me["id"])
+
+    pg_sqls: list[str] = []
+
+    def _capture_pg_sql(execute_state):
+        if execute_state.is_select:
+            compiled = str(execute_state.statement.compile(dialect=postgresql.dialect()))
+            pg_sqls.append(compiled)
+
+    event.listen(db_session, "do_orm_execute", _capture_pg_sql)
+    try:
+        placed = order_service.place_order(db_session, user, cid)
+    finally:
+        event.remove(db_session, "do_orm_execute", _capture_pg_sql)
+
+    assert placed.status == "PLACED"
+    for sql in pg_sqls:
+        upper = sql.upper()
+        assert not ("FOR UPDATE" in upper and "OUTER JOIN" in upper), sql
+    assert any("FROM CARTS" in s.upper() and "FOR UPDATE" in s.upper() for s in pg_sqls)

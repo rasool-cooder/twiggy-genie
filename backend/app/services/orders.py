@@ -267,12 +267,20 @@ def place_order(
                 "This confirmation ID has expired. Call preview_order again.",
             )
 
+        # Lock only the carts row first (PostgreSQL forbids FOR UPDATE on outer joins).
+        locked_cart = (
+            db.query(Cart)
+            .filter(Cart.id == conf.cart_id, Cart.user_id == user.id)
+            .with_for_update()
+            .first()
+        )
+        if locked_cart is None:
+            raise OrderError("EMPTY_CART", "Cart is empty or missing.")
         cart = (
             db.query(Cart)
             .populate_existing()
             .options(joinedload(Cart.items).joinedload(CartItem.dish))
-            .filter(Cart.id == conf.cart_id, Cart.user_id == user.id)
-            .with_for_update()
+            .filter(Cart.id == locked_cart.id, Cart.user_id == user.id)
             .first()
         )
         if cart is None or not cart.items:
