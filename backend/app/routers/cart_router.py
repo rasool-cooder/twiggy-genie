@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
 from app.auth import get_current_user
@@ -36,17 +36,19 @@ def _handle_cart_error(exc: Exception) -> HTTPException:
 def view_cart(
     current_user: Annotated[User, Depends(get_current_user)],
     db: Annotated[Session, Depends(get_db)],
+    conversation_id: str | None = Query(default=None),
 ) -> CartOut:
-    return cart_service.serialize_cart(db, current_user)
+    return cart_service.serialize_cart(db, current_user, conversation_id=conversation_id)
 
 
 @router.post("", response_model=CartOut)
 def create_or_get_cart(
     current_user: Annotated[User, Depends(get_current_user)],
     db: Annotated[Session, Depends(get_db)],
+    conversation_id: str | None = Query(default=None),
 ) -> CartOut:
     c = cart_service.get_or_create_cart(db, current_user)
-    return cart_service.serialize_cart(db, current_user, c)
+    return cart_service.serialize_cart(db, current_user, c, conversation_id=conversation_id)
 
 
 @router.post("/items", response_model=CartOut)
@@ -54,9 +56,12 @@ def add_item(
     payload: CartAddRequest,
     current_user: Annotated[User, Depends(get_current_user)],
     db: Annotated[Session, Depends(get_db)],
+    conversation_id: str | None = Query(default=None),
 ) -> CartOut:
     try:
-        return cart_service.add_to_cart(db, current_user, payload.dish_id, payload.quantity)
+        return cart_service.add_to_cart(
+            db, current_user, payload.dish_id, payload.quantity, conversation_id=conversation_id
+        )
     except (GuardrailViolation, cart_service.CartError) as exc:
         raise _handle_cart_error(exc) from exc
 
@@ -67,9 +72,12 @@ def update_item(
     payload: CartUpdateRequest,
     current_user: Annotated[User, Depends(get_current_user)],
     db: Annotated[Session, Depends(get_db)],
+    conversation_id: str | None = Query(default=None),
 ) -> CartOut:
     try:
-        return cart_service.update_cart_item(db, current_user, dish_id, payload.quantity)
+        return cart_service.update_cart_item(
+            db, current_user, dish_id, payload.quantity, conversation_id=conversation_id
+        )
     except (GuardrailViolation, cart_service.CartError) as exc:
         raise _handle_cart_error(exc) from exc
 
@@ -79,9 +87,12 @@ def remove_item(
     dish_id: str,
     current_user: Annotated[User, Depends(get_current_user)],
     db: Annotated[Session, Depends(get_db)],
+    conversation_id: str | None = Query(default=None),
 ) -> CartOut:
     try:
-        return cart_service.remove_cart_item(db, current_user, dish_id)
+        return cart_service.remove_cart_item(
+            db, current_user, dish_id, conversation_id=conversation_id
+        )
     except (GuardrailViolation, cart_service.CartError) as exc:
         raise _handle_cart_error(exc) from exc
 
@@ -90,5 +101,6 @@ def remove_item(
 def clear_user_cart(
     current_user: Annotated[User, Depends(get_current_user)],
     db: Annotated[Session, Depends(get_db)],
+    conversation_id: str | None = Query(default=None),
 ) -> CartOut:
-    return cart_service.clear_cart(db, current_user)
+    return cart_service.clear_cart(db, current_user, conversation_id=conversation_id)

@@ -76,8 +76,11 @@ export default function ChatPanel({
     }
   }
 
-  const hasPendingConfirmation = Boolean(preview?.confirmation_id || cart?.active_confirmation_id)
+  const cartBlocked = Boolean(cart?.order_blocked)
+  const hasCartItems = (cart?.item_count || 0) > 0
+  const hasPendingConfirmation = !cartBlocked && Boolean(preview?.confirmation_id || cart?.active_confirmation_id)
   const needsHighValue = Boolean(preview?.requires_high_value_confirm || cart?.requires_high_value_confirm)
+  const payableTotal = Number(preview?.total || cart?.total || 0).toFixed(2)
 
   return (
     <main className="flex-1 flex flex-col min-w-0 h-full bg-stone-50">
@@ -181,35 +184,83 @@ export default function ChatPanel({
         </div>
       </div>
 
-      {/* Quick confirmation chips when preview ready */}
-      {hasPendingConfirmation && !streaming && (
+      {/* Quick state-aware suggestion chips */}
+      {!streaming && (cartBlocked || hasPendingConfirmation || hasCartItems) && (
         <div className="px-4 md:px-6 pb-2">
           <div className="max-w-3xl mx-auto flex flex-wrap items-center gap-2">
-            <button
-              onClick={() =>
-                onSendMessage(
-                  needsHighValue
-                    ? `Yes, I explicitly confirm placing this high-value order of ₹${(preview?.total || cart?.total || 0).toFixed(2)}.`
-                    : 'Yes, please place the order.',
-                  needsHighValue
-                )
-              }
-              className="px-3.5 py-1.5 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold shadow-sm transition"
-            >
-              {needsHighValue ? 'Confirm High-Value Order (>₹2,000)' : 'Yes, place my order'}
-            </button>
-            <button
-              onClick={() => submit('Swap the item for something less spicy')}
-              className="px-3.5 py-1.5 rounded-full bg-white hover:bg-stone-100 border border-stone-200 text-stone-700 text-xs font-medium transition"
-            >
-              Swap for less spicy
-            </button>
-            <button
-              onClick={() => submit('Make it two')}
-              className="px-3.5 py-1.5 rounded-full bg-white hover:bg-stone-100 border border-stone-200 text-stone-700 text-xs font-medium transition"
-            >
-              Make it two
-            </button>
+            {cartBlocked ? (
+              <>
+                <button
+                  onClick={() => submit('Remove the incompatible item from my cart')}
+                  className="px-3.5 py-1.5 rounded-full bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold shadow-sm transition"
+                >
+                  Remove incompatible item
+                </button>
+                <button
+                  onClick={() => submit('Replace the incompatible item with a safe option')}
+                  className="px-3.5 py-1.5 rounded-full bg-white hover:bg-stone-100 border border-stone-200 text-stone-700 text-xs font-medium transition"
+                >
+                  Replace with safe option
+                </button>
+                <button
+                  onClick={() => submit('Show me my cart')}
+                  className="px-3.5 py-1.5 rounded-full bg-white hover:bg-stone-100 border border-stone-200 text-stone-700 text-xs font-medium transition"
+                >
+                  Show me my cart
+                </button>
+              </>
+            ) : hasPendingConfirmation ? (
+              <>
+                <button
+                  onClick={() =>
+                    onSendMessage(
+                      needsHighValue
+                        ? `Yes, I explicitly confirm placing this high-value order of ₹${payableTotal}.`
+                        : `Yes, please confirm and place my order for ₹${payableTotal}.`,
+                      needsHighValue
+                    )
+                  }
+                  className="px-3.5 py-1.5 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold shadow-sm transition"
+                >
+                  {needsHighValue
+                    ? `Confirm High-Value Order (₹${payableTotal})`
+                    : `Yes, place my order (₹${payableTotal})`}
+                </button>
+                <button
+                  onClick={() => submit('Swap the item for something less spicy')}
+                  className="px-3.5 py-1.5 rounded-full bg-white hover:bg-stone-100 border border-stone-200 text-stone-700 text-xs font-medium transition"
+                >
+                  Swap for less spicy
+                </button>
+                <button
+                  onClick={() => submit('Make it two')}
+                  className="px-3.5 py-1.5 rounded-full bg-white hover:bg-stone-100 border border-stone-200 text-stone-700 text-xs font-medium transition"
+                >
+                  Make it two
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  onClick={() => submit('Preview my order')}
+                  className="px-3.5 py-1.5 rounded-full bg-stone-900 hover:bg-stone-800 text-white text-xs font-semibold shadow-sm transition"
+                >
+                  Preview my order
+                </button>
+                <button
+                  onClick={() => submit('Show me my cart')}
+                  className="px-3.5 py-1.5 rounded-full bg-white hover:bg-stone-100 border border-stone-200 text-stone-700 text-xs font-medium transition"
+                >
+                  Show me my cart
+                </button>
+                <button
+                  onClick={() => submit('Clear my cart')}
+                  className="px-3.5 py-1.5 rounded-full bg-white hover:bg-stone-100 border border-stone-200 text-stone-700 text-xs font-medium transition"
+                >
+                  Clear my cart
+                </button>
+              </>
+            )}
           </div>
         </div>
       )}

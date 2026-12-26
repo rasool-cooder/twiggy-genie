@@ -11,11 +11,13 @@ from sqlalchemy.orm import Session, joinedload
 
 from app.config import get_settings
 from app.guardrails import (
+    ConversationConstraintState,
     GuardrailViolation,
     check_allergen_guardrail,
     check_budget_guardrail,
     check_diet_guardrail,
     check_restaurant_open,
+    dish_matches_intent,
     requires_high_value_confirmation,
 )
 from app.models import (
@@ -31,6 +33,7 @@ from app.schemas import OrderItemOut, OrderOut, OrderPreviewOutput
 from app.services.cart import (
     compute_totals,
     ensure_utc,
+    get_active_session_constraints,
     get_or_create_cart,
     invalidate_cart_confirmations,
 )
@@ -73,9 +76,13 @@ def compute_cart_hash(cart_items: list[CartItem]) -> str:
 
 
 def _validate_cart_items_and_compute(
-    db: Session, user: User, cart: Cart
+    db: Session,
+    user: User,
+    cart: Cart,
+    *,
+    constraints: ConversationConstraintState | None = None,
 ) -> tuple[Restaurant, list[CartItem], float, float, float, float, float, int]:
-    """Validate open restaurant + diet + allergens on every cart item and price it."""
+    """Validate open restaurant + strictest diet + allergens on every cart item and price it."""
     if not cart.items or not cart.restaurant_id:
         raise OrderError("EMPTY_CART", "Your cart is empty. Add items before previewing or placing an order.")
 
@@ -86,8 +93,12 @@ def _validate_cart_items_and_compute(
     check_restaurant_open(restaurant.name, restaurant.is_open)
 
     profile = user.profile
-    user_diet = profile.diet if profile else "veg"
-    user_allergens = profile.allergens if profile else []
+    if constraints is not None:
+        user_diet = constraints.effective_diet
+        user_allergens = constraints.effective_allergens
+    else:
+        user_diet = profile.diet if profile else "veg"
+        user_allergens = profile.allergens if profile else []
 
     subtotal = 0.0
     max_prep = 0
@@ -116,6 +127,7 @@ def preview_order(
     user: User,
     *,
     max_total_inr: float | None = None,
+    conversation_id: str | None = None,
 ) -> OrderPreviewOutput:
     """Step 1 of two-step confirmation: validate cart and issue confirmation ID."""
     settings = get_settings()
@@ -129,13 +141,26 @@ def preview_order(
     )
     assert cart is not None
 
-    restaurant, items, subtotal, delivery_fee, tax, total, dist_km, eta_minutes = (
-        _validate_cart_items_and_compute(db, user, cart)
+    constraints = get_active_session_constraints(db, user, conversation_id=conversation_id)
+    try:
+        restaurant, items, subtotal, delivery_fee, tax, total, dist_km, eta_minutes = (
+            _validate_cart_items_and_compute(db, user, cart, constraints=constraints)
+        )
+    except GuardrailViolation:
+        # Invalidate any stale confirmation on an incompatible cart without deleting user's items.
+        invalidate_cart_confirmations(db, cart.id)
+        db.commit()
+        raise
+
+    effective_budget = (
+        min(float(max_total_inr), float(constraints.active_budget_inr))
+        if max_total_inr is not None and constraints.active_budget_inr is not None
+        else (max_total_inr if max_total_inr is not None else constraints.active_budget_inr)
     )
-    if max_total_inr is not None:
+    if effective_budget is not None:
         check_budget_guardrail(
             total,
-            max_total_inr,
+            effective_budget,
             subtotal=subtotal,
             delivery_fee=delivery_fee,
             tax=tax,
@@ -240,6 +265,7 @@ def place_order(
     high_value_confirmed: bool = False,
     *,
     max_total_inr: float | None = None,
+    conversation_id: str | None = None,
 ) -> OrderOut:
     """Step 2 of two-step confirmation: atomically validate confirmation and create order."""
     if not confirmation_id or not confirmation_id.strip():
@@ -249,6 +275,13 @@ def place_order(
         )
 
     now = datetime.now(timezone.utc)
+    constraints = get_active_session_constraints(db, user, conversation_id=conversation_id)
+    if conversation_id is None and constraints.ambiguous_conversation:
+        raise OrderError(
+            "AMBIGUOUS_CONVERSATION_STATE",
+            "Multiple active conversations exist with differing budgets, dietary restrictions, or order intents. "
+            "Specify the active conversation_id and generate a fresh preview before placing this order.",
+        )
     try:
         # Row-level lock on PostgreSQL (no-op on SQLite, where write tx is serialized).
         conf = (
@@ -284,6 +317,54 @@ def place_order(
                 "This confirmation ID has expired. Call preview_order again.",
             )
 
+        # Reject confirmations created before a newer order intent, budget change, or dietary restriction.
+        conf_created = ensure_utc(conf.created_at)
+        if constraints.budget_approved_only:
+            conf.is_invalidated = True
+            db.commit()
+            raise OrderError(
+                "BUDGET_APPROVAL_NOT_ORDER_CONFIRMATION",
+                "Budget increase was approved, which is distinct from final order confirmation. "
+                "Update the cart with the exact requested items/quantity, call preview_order, "
+                "and ask the user to explicitly confirm the final cart and payable total.",
+            )
+        if (
+            constraints.latest_intent_at is not None
+            and conf_created is not None
+            and conf_created < constraints.latest_intent_at
+        ):
+            conf.is_invalidated = True
+            db.commit()
+            raise OrderError(
+                "STALE_CONFIRMATION_INTENT_CHANGED",
+                "Your requested order changed after this preview was created. "
+                "Generate a fresh preview_order for the new request and confirm it explicitly.",
+            )
+        if (
+            constraints.latest_budget_change_at is not None
+            and conf_created is not None
+            and conf_created < constraints.latest_budget_change_at
+        ):
+            conf.is_invalidated = True
+            db.commit()
+            raise OrderError(
+                "STALE_CONFIRMATION_BUDGET_CHANGED",
+                "Your budget changed after this preview was created. "
+                "Generate a fresh preview_order and confirm the final payable total.",
+            )
+        if (
+            constraints.latest_restriction_at is not None
+            and conf_created is not None
+            and conf_created < constraints.latest_restriction_at
+        ):
+            conf.is_invalidated = True
+            db.commit()
+            raise OrderError(
+                "STALE_CONFIRMATION_RESTRICTIONS_CHANGED",
+                "Your dietary or allergen restrictions changed after this preview was created. "
+                "Validate your cart and generate a fresh preview_order.",
+            )
+
         # Lock only the carts row first (PostgreSQL forbids FOR UPDATE on outer joins).
         locked_cart = (
             db.query(Cart)
@@ -308,13 +389,63 @@ def place_order(
                 "Cart contents changed after preview_order. Call preview_order again.",
             )
 
-        restaurant, items, subtotal, delivery_fee, tax, total, _dist, eta_minutes = (
-            _validate_cart_items_and_compute(db, user, cart)
+        try:
+            restaurant, items, subtotal, delivery_fee, tax, total, _dist, eta_minutes = (
+                _validate_cart_items_and_compute(db, user, cart, constraints=constraints)
+            )
+        except GuardrailViolation:
+            conf.is_invalidated = True
+            invalidate_cart_confirmations(db, cart.id)
+            db.commit()
+            raise
+
+        # Prevent silently placing a different dish or quantity than the latest explicit user request.
+        if constraints.pending_dish_phrase:
+            matching_items = [
+                ci for ci in items if dish_matches_intent(ci.dish.name, constraints.pending_dish_phrase)
+            ]
+            if not matching_items:
+                conf.is_invalidated = True
+                db.commit()
+                current_summary = ", ".join(f"{ci.quantity}x {ci.dish.name}" for ci in items)
+                raise OrderError(
+                    "ORDER_INTENT_MISMATCH",
+                    f"Cannot place order: cart contains ({current_summary}) which does not match your "
+                    f"latest requested item '{constraints.pending_dish_phrase}'. "
+                    "Never silently substitute items. Ask permission or update the cart and call preview_order.",
+                )
+            if constraints.pending_quantity is not None:
+                matched_qty = sum(ci.quantity for ci in matching_items)
+                if matched_qty != constraints.pending_quantity:
+                    conf.is_invalidated = True
+                    db.commit()
+                    raise OrderError(
+                        "ORDER_INTENT_MISMATCH",
+                        f"Cannot place order: cart has {matched_qty}x '{constraints.pending_dish_phrase}', "
+                        f"not your requested {constraints.pending_quantity}x. "
+                        "Never silently substitute quantities. Update the cart or ask the user for explicit approval.",
+                    )
+        elif constraints.pending_quantity is not None:
+            total_qty = sum(ci.quantity for ci in items)
+            if total_qty != constraints.pending_quantity and len(items) == 1:
+                conf.is_invalidated = True
+                db.commit()
+                raise OrderError(
+                    "ORDER_INTENT_MISMATCH",
+                    f"Cannot place order: cart has {total_qty}x '{items[0].dish.name}', "
+                    f"not your requested {constraints.pending_quantity}x. "
+                    "Never silently change quantities without user approval.",
+                )
+
+        effective_budget = (
+            min(float(max_total_inr), float(constraints.active_budget_inr))
+            if max_total_inr is not None and constraints.active_budget_inr is not None
+            else (max_total_inr if max_total_inr is not None else constraints.active_budget_inr)
         )
-        if max_total_inr is not None:
+        if effective_budget is not None:
             check_budget_guardrail(
                 total,
-                max_total_inr,
+                effective_budget,
                 subtotal=subtotal,
                 delivery_fee=delivery_fee,
                 tax=tax,

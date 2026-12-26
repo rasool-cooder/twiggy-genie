@@ -117,7 +117,11 @@ sequenceDiagram
     O-->>A: Order placed (PLACED)
 ```
 
-Any change to the cart (`add`, `set_quantity`, `remove`, `clear`) increments `cart.version` and marks all unused confirmations `is_invalidated = True`.
+Any change to the cart (`add`, `set_quantity`, `remove`, `clear`) increments `cart.version` and marks all unused confirmations `is_invalidated = True`. Additionally, `place_order` verifies the confirmation against conversation-level state (`ConversationConstraintState`):
+- **Budget approval vs. order confirmation:** Affirmative replies to budget-increase questions set `budget_approved_only=True` and reject old confirmations with `BUDGET_APPROVAL_NOT_ORDER_CONFIRMATION` until a fresh preview is generated and confirmed.
+- **Stale intent / restriction / budget rejection:** Confirmations created before a newer user order intent, budget change, or dietary/allergen declaration are invalidated and rejected (`STALE_CONFIRMATION_*`).
+- **No silent item or quantity substitution:** `ORDER_INTENT_MISMATCH` blocks placement when the cart dish or quantity differs from the user's latest explicit request, even with a fresh preview.
+- **Conversation isolation & fail-closed ambiguity:** Explicit `conversation_id` propagates via `?conversation_id=...` on REST and `X-Twiggy-Conversation-Id` on `/mcp` (ownership-checked in `MCPBearerAuthMiddleware`). If multiple conversations exist with differing rules and `conversation_id` is omitted, `place_order` fails closed (`AMBIGUOUS_CONVERSATION_STATE`).
 
 ## 7. Guardrail Implementation
 
@@ -134,6 +138,10 @@ All 5 mandatory guardrails live in `backend/app/guardrails.py` and run on every 
 - **8 Exact MCP Tools with `action` on `add_to_cart`**: Keeps the tool surface strictly equal to the 8 mandated names while supporting full multi-turn cart edits (`add`, `set_quantity`, `remove`, `clear_cart`).
 - **PostgreSQL + SQLite Compatibility**: Production targets PostgreSQL (via `psycopg` v3), while local dev and pytest run cleanly on SQLite using portable SQLAlchemy types (`JSON`, UTC-aware `DateTime`, `PRAGMA foreign_keys=ON`).
 - **Direct ASGI Route for `/mcp`**: Avoids Starlette's default `307 Temporary Redirect` from `/mcp` to `/mcp/`, which can break strict MCP HTTP clients on `POST`.
+- **Non-blocking Async MCP Tools**: All 8 MCP tools and auth lookups offload synchronous SQLAlchemy work via `anyio.to_thread.run_sync(...)` with duration and secret-redacted exception logging.
+- **Gemini Rate Limiting & Transport Retries**: `AsyncRateLimiter` (default `12 RPM` sliding window, per-loop `asyncio.Lock`, non-blocking `await asyncio.sleep()`) gates every `generate_content` call. `_generate_content_with_retry()` applies bounded exponential backoff with jitter and `Retry-After`/`retryDelay` parsing for temporary `429`s, `5xx`s, and transient `httpx`/`httpx2` transport errors (`ReadError`, `ConnectError`, `ReadTimeout`, `RemoteProtocolError`), fast-fails on daily quota exhaustion (`500 RPD` free tier), and never retries cart mutations or order placements.
+- **Latest Verified Metrics (`2026-12-26`)**: **53/53 pytest tests passed** (`15.72s`), frontend `vite build` passed. Full 25-intent eval on isolated SQLite (`gemini-3.5-flash-lite`): **80.0% (20/25)**, `0` violations, `5` daily free-tier `quota_exhausted`, `0` RPM/timeout/task failures (`evaluations/latest_report.json`); prior pre-quota run achieved **96.0% (24/25)** with `0` violations (`evaluations/eval_report_post_prod_fixes.json`).
+- **Known Limitations**: Free-tier daily quota (500 RPD), regex-based natural-language intent/diet extraction outside standard phrasings, and Render Free idle spin-down latency.
 
 ## 9. Free-Tier Deployment
 
@@ -164,3 +172,9 @@ seed the 120 restaurants and 3,000 dishes before the Render service is used.
 The frontend's `VITE_API_BASE_URL` is a Vercel build-time variable and is used
 for REST calls, chat SSE, and order-status SSE. Render Free may spin down while
 idle; Neon is the durable store, not the Render filesystem.
+
+Production backend deployment:
+- API Base: `https://twiggy-genie-api-4yrj.onrender.com`
+- Health: `https://twiggy-genie-api-4yrj.onrender.com/health`
+- MCP: `https://twiggy-genie-api-4yrj.onrender.com/mcp` (Bearer JWT required)
+- Frontend (Vercel): configured via `VITE_API_BASE_URL` and matched in Render `CORS_ORIGINS`.

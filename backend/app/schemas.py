@@ -182,6 +182,10 @@ class CartOut(BaseModel):
     requires_high_value_confirm: bool = False
     active_confirmation_id: str | None = None
     active_confirmation_expires_at: datetime | None = None
+    order_blocked: bool = False
+    blocking_reasons: list[str] = Field(default_factory=list)
+    effective_diet: str | None = None
+    effective_allergens: list[str] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------

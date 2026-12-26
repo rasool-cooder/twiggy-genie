@@ -44,7 +44,9 @@ export default function CartPanel({
 
   const items = cart?.items || []
   const isEmpty = items.length === 0
-  const activeConfirmationId = preview?.confirmation_id || cart?.active_confirmation_id
+  const isBlocked = Boolean(cart?.order_blocked)
+  const blockingReasons = cart?.blocking_reasons || []
+  const activeConfirmationId = isBlocked ? null : (preview?.confirmation_id || cart?.active_confirmation_id)
   const requiresHighValue = Boolean(preview?.requires_high_value_confirm || cart?.requires_high_value_confirm)
 
   return (
@@ -177,7 +179,7 @@ export default function CartPanel({
                           </div>
                         </div>
                         <span className="text-xs font-bold text-stone-900 shrink-0">
-                          ₹{item.line_total.toFixed(0)}
+                          ₹{item.line_total.toFixed(2)}
                         </span>
                       </div>
 
@@ -242,6 +244,19 @@ export default function CartPanel({
                 </div>
               </div>
 
+              {/* Incompatible cart blocker (diet/allergen/closed) */}
+              {isBlocked && (
+                <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-[11px] space-y-1">
+                  <div className="flex items-center gap-1.5 font-semibold">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                    Order blocked — cart conflict
+                  </div>
+                  {blockingReasons.map((reason, idx) => (
+                    <p key={idx} className="leading-snug">{reason}</p>
+                  ))}
+                </div>
+              )}
+
               {/* Confirmation status pill */}
               {activeConfirmationId ? (
                 <div className="p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-[11px]">
@@ -281,7 +296,7 @@ export default function CartPanel({
               {!activeConfirmationId ? (
                 <button
                   onClick={onPreviewOrder}
-                  disabled={actionLoading || !cart.restaurant_is_open}
+                  disabled={actionLoading || !cart.restaurant_is_open || isBlocked}
                   className="w-full py-2.5 rounded-xl bg-stone-900 hover:bg-stone-800 disabled:opacity-50 text-white text-xs font-semibold transition"
                 >
                   {actionLoading ? 'Validating…' : 'Preview & Lock Order'}
@@ -289,10 +304,10 @@ export default function CartPanel({
               ) : (
                 <button
                   onClick={() => onPlaceOrder(activeConfirmationId, highValueChecked)}
-                  disabled={actionLoading || (requiresHighValue && !highValueChecked)}
+                  disabled={actionLoading || isBlocked || (requiresHighValue && !highValueChecked)}
                   className="w-full py-2.5 rounded-xl bg-orange-600 hover:bg-orange-700 disabled:opacity-50 text-white text-xs font-semibold transition shadow-sm"
                 >
-                  {actionLoading ? 'Placing Order…' : `Confirm & Place Order (₹${cart.total.toFixed(0)})`}
+                  {actionLoading ? 'Placing Order…' : `Confirm & Place Order (₹${cart.total.toFixed(2)})`}
                 </button>
               )}
             </div>

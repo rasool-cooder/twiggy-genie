@@ -104,6 +104,10 @@ def search_restaurants(
 
     restaurants = q.all()
     q_norm = query.strip().lower() if query else None
+    dessert_keywords = (
+        "brownie", "custard", "gulab jamun", "rasmalai", "halwa",
+        "kheer", "kulfi", "cake", "laddu", "barfi", "jalebi", "dessert", "sweet",
+    )
 
     results: list[RestaurantSummary] = []
     for rest in restaurants:
@@ -132,8 +136,13 @@ def search_restaurants(
             dish_eta = calculate_delivery_eta_minutes(dish.prep_minutes, dist_km)
             if max_eta_minutes is not None and dish_eta > int(max_eta_minutes):
                 continue
-            if q_norm and not rest_matches_text and q_norm not in dish.name.lower():
-                continue
+            if q_norm and not rest_matches_text:
+                dish_low = dish.name.lower()
+                if q_norm in ("dessert", "desserts", "sweet", "sweets"):
+                    if not any(kw in dish_low for kw in dessert_keywords):
+                        continue
+                elif q_norm not in dish_low:
+                    continue
             matching_dishes.append(dish)
 
         # Require at least one matching dish when dish-level filters or a text query are active

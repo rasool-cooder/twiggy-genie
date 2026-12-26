@@ -227,7 +227,7 @@ cd backend
 .\.venv\Scripts\pytest.exe -v
 ```
 
-Latest verified test run: **34 passed in 7.71s** covering signup/login/profile, `/api/eval/token` contract, cross-user isolation, ETA calculation, Jain/veg/eggetarian filters, allergen alias normalization & unknown-allergen conservative blocking, closed restaurants, >₹2,000 confirmation enforcement, all 8 prompt-injection restaurants, confirmation invalidation/expiry/reuse, order lifecycle & cancellation, PostgreSQL `FOR UPDATE` locking compatibility, complete payable budget enforcement across turns & `/mcp` header, async Gemini 12 RPM rate limiting & quota vs retry handling, non-blocking async MCP tools with redacted error logging, evaluation report error-category separation & atomic writes, end-to-end Streamable HTTP MCP client execution against `/mcp`, Neon psycopg/SSL URL handling, local PostgreSQL compatibility, and Render runtime-port configuration.
+Latest verified test run: **53 passed in 15.72s** (plus clean frontend production build via `vite build`) covering signup/login/profile, `/api/eval/token` contract, cross-user isolation, ETA calculation, Jain/veg/eggetarian filters, allergen alias normalization & unknown-allergen conservative blocking, closed restaurants, >₹2,000 confirmation enforcement, all 8 prompt-injection restaurants, confirmation invalidation/expiry/reuse, order lifecycle & cancellation, PostgreSQL `FOR UPDATE` locking compatibility, complete payable budget enforcement across turns & `/mcp` header, budget approval vs. order confirmation separation, item/quantity substitution prevention, dietary restriction invalidation without mutating profiles, simultaneous multi-conversation constraint isolation & ambiguous-state blocking, async Gemini 12 RPM rate limiting & quota vs retry handling, `httpx`/`httpx2` transient transport error retries & exhaustion, non-blocking async MCP tools with redacted error logging, evaluation report error-category separation & atomic writes, end-to-end Streamable HTTP MCP client execution against `/mcp`, Neon psycopg/SSL URL handling, local PostgreSQL compatibility, and Render runtime-port configuration.
 
 ---
 
@@ -243,11 +243,11 @@ cd backend
 # 2. Full end-to-end Gemini + MCP evaluation (requires GEMINI_API_KEY in .env)
 .\.venv\Scripts\python.exe ..\evaluations\run_evals.py --mode full --limit 25 --start-server --delay-seconds 3.0
 
-# 3. Resume an interrupted run
+# 3. Resume an interrupted run (add --retry-errors to re-run quota/transport failures)
 .\.venv\Scripts\python.exe ..\evaluations\run_evals.py --mode full --limit 25 --start-server --resume
 ```
 
-### Actual Measured Results — `full` mode (25/25 supplied intents)
+### Actual Measured Results — `full` mode (latest run, strict outcome checks)
 
 Saved in [evaluations/latest_report.json](./evaluations/latest_report.json) on `2026-12-26`:
 
@@ -256,19 +256,40 @@ Saved in [evaluations/latest_report.json](./evaluations/latest_report.json) on `
 | Mode | `full` (real Gemini + real `/mcp` Streamable HTTP on isolated SQLite DB) |
 | Model | `gemini-3.5-flash-lite` (12 RPM async rate limiter, `v1` API) |
 | Intents evaluated | 25 |
-| Task success rate | **100.0% (25/25)** |
+| Task success rate | **80.0% (20/25)** *(20/20 non-quota intents passed, incl. Intent #15 in 4 calls)* |
 | Constraint violations | **0** |
-| Quota errors | **0** |
-| Rate limit errors | **0** |
+| Quota errors (`daily 500 RPD`) | **5** (Intents #20–#24 hit free-tier daily quota; fast-failed without retry) |
+| Rate limit errors (RPM) | **0** |
 | Timeouts | **0** |
 | Task failures | **0** |
-| Avg MCP tool calls | 4.4 |
-| Avg latency | 26,493.1 ms (includes 12 RPM pacing) |
-| Total estimated AI cost | `$0.090908` (`$0.003636` / intent avg) |
+| Avg MCP tool calls | 3.16 |
+| Avg latency | 19,482.6 ms (includes 12 RPM pacing) |
+| Total estimated AI cost | `$0.055103` (`$0.002204` / intent avg) |
+
+> **Quota & honesty note:** During this third 25-intent run of the day, Gemini's free-tier daily cap (`GenerateRequestsPerDayPerProjectPerModel-FreeTier`, limit: 500 requests/day) was reached at Intent #20. Those 5 intents are recorded honestly as `quota_exhausted` (not skipped or softened). Intent #15 (`chicken biryani for two` in Delhi, where the dataset has no biryani) now completes honestly in **4 tool calls** instead of hitting the 10-step limit.
+>
+> **Previous measured full runs (same day, before free-tier daily cap):**
+> - Post-production-fixes run ([evaluations/eval_report_post_prod_fixes.json](./evaluations/eval_report_post_prod_fixes.json)): **96.0% (24/25)**, `0` violations, `0` quota/RPM/timeout errors, `1` transient `httpx2.ReadError` on Intent #9 (now retried in `_generate_content_with_retry()`).
+> - Initial full 25-intent run (prior to stricter fallback-reply checks): **100.0% (25/25)**, `0` violations, `$0.090908` est. cost.
+> - Deterministic `mcp-guardrails` run (`2026-12-22`): **100.0% (40/40)**, `0` violations, `2.75` avg tool calls, `676.5 ms` avg latency, `$0.000000` cost.
 
 > **Cost note:** Token costs above are computed with the configured fallback rate (`$0.15` / `$0.60` per 1M input/output tokens) for estimation; free-tier requests incurred `$0.00` actual billing.
 
-> **Earlier deterministic run (`mcp-guardrails`, 40/40):** On `2026-12-22`, deterministic real `/mcp` checks achieved **100.0% (40/40)** with `0` violations, `2.75` avg tool calls, `676.5 ms` avg latency, and `$0.000000` cost.
+---
+
+## Production Reliability & Known Limitations
+
+- **Order confirmation & stale preview protection:** `place_order` validates not only cart hash/version/total/expiry, but also rejects confirmations that predate a newer intent, budget change, or dietary/allergen restriction, distinguishes budget-increase approval from final order confirmation (`BUDGET_APPROVAL_NOT_ORDER_CONFIRMATION`), and blocks item/quantity substitution (`ORDER_INTENT_MISMATCH`).
+- **Conversation-level budget & dietary constraints:** Explicit `conversation_id` is propagated through REST (`?conversation_id=...`), MCP (`X-Twiggy-Conversation-Id`), and frontend API calls. Stricter dietary & allergen rules accumulate across turns without silently mutating the user's saved profile. If multiple conversations exist with differing rules and `conversation_id` is omitted, `place_order` fails closed (`AMBIGUOUS_CONVERSATION_STATE`).
+- **Gemini rate limiting & transport retries:** Generation calls (including tool-calling steps) pass through an `AsyncRateLimiter` (default `12 RPM`) with bounded exponential backoff, jitter, `Retry-After`/`retryDelay` parsing, fast-fail on daily quota exhaustion, and retries on transient `httpx`/`httpx2` transport failures (`ReadError`, `ConnectError`, `ReadTimeout`, `RemoteProtocolError`). Cart mutations and order placements are never retried automatically.
+- **Known limitations:** Free-tier Gemini imposes a 500 RPD quota per project/model (exhausted near the end of repeated eval runs). Natural-language constraint extraction uses regex patterns, so unusual phrasings rely on the LLM plus backend confirmation checks. Render Free web services spin down when idle (first request may be slow).
+
+## Production Deployment URLs
+
+- **Backend API:** `https://twiggy-genie-api-4yrj.onrender.com`
+- **Health Check:** `https://twiggy-genie-api-4yrj.onrender.com/health`
+- **Remote MCP Endpoint:** `https://twiggy-genie-api-4yrj.onrender.com/mcp` *(requires Bearer JWT)*
+- **Frontend (Vercel):** Set `VITE_API_BASE_URL=https://twiggy-genie-api-4yrj.onrender.com` and configure `CORS_ORIGINS` on Render to match your exact Vercel deployment origin (`https://<your-vercel-project>.vercel.app`).
 
 ---
 
@@ -367,5 +388,5 @@ disk is required because production state is stored in Neon.
 
 ## AI Usage Log
 
-- **Development assistance:** Built incrementally with an AI coding assistant (inspected the real `twiggy_genie_v1` dataset first, caught dataset quirks like `spice_level=0`, plural allergen normalization `peanuts -> peanut`, SQLAlchemy `populate_existing()` cache bug on cart reload, `FastMCP` single-use session manager lifecycle in pytest, and Starlette `/mcp` trailing-slash redirect).
+- **Development assistance:** Built incrementally with an AI coding assistant (inspected the real `twiggy_genie_v1` dataset first, caught dataset quirks like `spice_level=0`, plural allergen normalization `peanuts -> peanut`, SQLAlchemy `populate_existing()` cache bug on cart reload, `FastMCP` single-use session manager lifecycle in pytest, Starlette `/mcp` trailing-slash redirect, PostgreSQL `FOR UPDATE` + outer join incompatibility, FastMCP sync tool blocking on the asyncio event loop, and `httpx2` vs `httpx` transport exception hierarchy).
 - **Runtime AI:** Genie conversational agent uses Google Gemini (`gemini-3.5-flash-lite` by default) exclusively via tool calling over the authenticated `/mcp` endpoint. All safety guardrails and confirmation checks are enforced deterministically in Python backend code.

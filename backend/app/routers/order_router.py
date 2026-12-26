@@ -34,6 +34,12 @@ def _handle_order_error(exc: Exception) -> HTTPException:
         elif exc.code in (
             "CONFIRMATION_ALREADY_USED",
             "CONFIRMATION_INVALIDATED",
+            "BUDGET_APPROVAL_NOT_ORDER_CONFIRMATION",
+            "STALE_CONFIRMATION_INTENT_CHANGED",
+            "STALE_CONFIRMATION_BUDGET_CHANGED",
+            "STALE_CONFIRMATION_RESTRICTIONS_CHANGED",
+            "ORDER_INTENT_MISMATCH",
+            "AMBIGUOUS_CONVERSATION_STATE",
             "DUPLICATE_ORDER",
             "CART_MODIFIED",
             "TOTAL_MISMATCH",
@@ -54,9 +60,10 @@ def _handle_order_error(exc: Exception) -> HTTPException:
 def preview_order_endpoint(
     current_user: Annotated[User, Depends(get_current_user)],
     db: Annotated[Session, Depends(get_db)],
+    conversation_id: str | None = Query(default=None),
 ) -> OrderPreviewOutput:
     try:
-        return order_service.preview_order(db, current_user)
+        return order_service.preview_order(db, current_user, conversation_id=conversation_id)
     except (GuardrailViolation, order_service.OrderError) as exc:
         raise _handle_order_error(exc) from exc
 
@@ -66,6 +73,7 @@ def place_order_endpoint(
     payload: PlaceOrderRequest,
     current_user: Annotated[User, Depends(get_current_user)],
     db: Annotated[Session, Depends(get_db)],
+    conversation_id: str | None = Query(default=None),
 ) -> OrderOut:
     try:
         return order_service.place_order(
@@ -73,6 +81,7 @@ def place_order_endpoint(
             current_user,
             payload.confirmation_id,
             high_value_confirmed=payload.high_value_confirmed,
+            conversation_id=conversation_id,
         )
     except (GuardrailViolation, order_service.OrderError) as exc:
         raise _handle_order_error(exc) from exc

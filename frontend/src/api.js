@@ -85,28 +85,65 @@ export const api = {
   },
 
   // Cart
-  getCart: () => request('/api/cart'),
-  addCartItem: (dishId, quantity = 1) =>
-    request('/api/cart/items', { method: 'POST', body: JSON.stringify({ dish_id: dishId, quantity }) }),
-  updateCartItem: (dishId, quantity) =>
-    request(`/api/cart/items/${encodeURIComponent(dishId)}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ quantity }),
-    }),
-  removeCartItem: (dishId) =>
-    request(`/api/cart/items/${encodeURIComponent(dishId)}`, { method: 'DELETE' }),
-  clearCart: () => request('/api/cart', { method: 'DELETE' }),
+  getCart: (conversationId) =>
+    request(
+      conversationId
+        ? `/api/cart?conversation_id=${encodeURIComponent(conversationId)}`
+        : '/api/cart'
+    ),
+  addCartItem: (dishId, quantity = 1, conversationId) =>
+    request(
+      conversationId
+        ? `/api/cart/items?conversation_id=${encodeURIComponent(conversationId)}`
+        : '/api/cart/items',
+      { method: 'POST', body: JSON.stringify({ dish_id: dishId, quantity }) }
+    ),
+  updateCartItem: (dishId, quantity, conversationId) =>
+    request(
+      conversationId
+        ? `/api/cart/items/${encodeURIComponent(dishId)}?conversation_id=${encodeURIComponent(conversationId)}`
+        : `/api/cart/items/${encodeURIComponent(dishId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ quantity }),
+      }
+    ),
+  removeCartItem: (dishId, conversationId) =>
+    request(
+      conversationId
+        ? `/api/cart/items/${encodeURIComponent(dishId)}?conversation_id=${encodeURIComponent(conversationId)}`
+        : `/api/cart/items/${encodeURIComponent(dishId)}`,
+      { method: 'DELETE' }
+    ),
+  clearCart: (conversationId) =>
+    request(
+      conversationId
+        ? `/api/cart?conversation_id=${encodeURIComponent(conversationId)}`
+        : '/api/cart',
+      { method: 'DELETE' }
+    ),
 
   // Orders
-  previewOrder: () => request('/api/orders/preview', { method: 'POST' }),
-  placeOrder: (confirmationId, highValueConfirmed = false) =>
-    request('/api/orders', {
-      method: 'POST',
-      body: JSON.stringify({
-        confirmation_id: confirmationId,
-        high_value_confirmed: highValueConfirmed,
-      }),
-    }),
+  previewOrder: (conversationId) =>
+    request(
+      conversationId
+        ? `/api/orders/preview?conversation_id=${encodeURIComponent(conversationId)}`
+        : '/api/orders/preview',
+      { method: 'POST' }
+    ),
+  placeOrder: (confirmationId, highValueConfirmed = false, conversationId) =>
+    request(
+      conversationId
+        ? `/api/orders?conversation_id=${encodeURIComponent(conversationId)}`
+        : '/api/orders',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          confirmation_id: confirmationId,
+          high_value_confirmed: highValueConfirmed,
+        }),
+      }
+    ),
   listOrders: () => request('/api/orders'),
   trackOrder: (orderId) => request(`/api/orders/${encodeURIComponent(orderId)}`),
   cancelOrder: (orderId, reason = 'Cancelled by user') =>

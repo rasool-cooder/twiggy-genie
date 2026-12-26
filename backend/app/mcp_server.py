@@ -39,7 +39,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from app.auth import decode_access_token
 from app.database import SessionLocal
 from app.guardrails import GuardrailViolation
-from app.models import User
+from app.models import Conversation, User
 from app.schemas import (
     CartOut,
     MenuOutput,
@@ -55,6 +55,7 @@ logger = logging.getLogger(__name__)
 T = TypeVar("T")
 
 MAX_BUDGET_HEADER = "x-twiggy-max-budget"
+CONVERSATION_ID_HEADER = "x-twiggy-conversation-id"
 
 _SECRET_LOG_PATTERNS = (
     re.compile(r"(Bearer\s+)[A-Za-z0-9._\-]+", re.IGNORECASE),
@@ -64,6 +65,7 @@ _SECRET_LOG_PATTERNS = (
 
 _current_user_id: ContextVar[str | None] = ContextVar("mcp_current_user_id", default=None)
 _current_max_budget_inr: ContextVar[float | None] = ContextVar("mcp_current_max_budget_inr", default=None)
+_current_conversation_id: ContextVar[str | None] = ContextVar("mcp_current_conversation_id", default=None)
 
 
 mcp = FastMCP(
@@ -117,6 +119,16 @@ def _load_authenticated_user(db: Session, user_id: str | None) -> User:
 def _user_exists(user_id: str) -> bool:
     with SessionLocal() as db:
         return db.get(User, user_id) is not None
+
+
+def _conversation_belongs_to_user(user_id: str, conversation_id: str) -> bool:
+    with SessionLocal() as db:
+        return (
+            db.query(Conversation.id)
+            .filter(Conversation.id == conversation_id, Conversation.user_id == user_id)
+            .first()
+            is not None
+        )
 
 
 async def _run_mcp_tool(tool_name: str, fn: Callable[[], T]) -> T:
@@ -254,6 +266,7 @@ async def add_to_cart(
     max_total_inr: float | None = None,
 ) -> CartOut:
     user_id = _current_user_id.get()
+    conv_id = _current_conversation_id.get()
     budget_cap = _effective_max_budget(max_total_inr)
 
     def _exec() -> CartOut:
@@ -261,17 +274,17 @@ async def add_to_cart(
             user = _load_authenticated_user(db, user_id)
             try:
                 if action == "clear_cart":
-                    return cart_service.clear_cart(db, user)
+                    return cart_service.clear_cart(db, user, conversation_id=conv_id)
                 if not dish_id.strip():
                     raise ValueError("INVALID_ARGUMENT: dish_id is required unless action='clear_cart'.")
                 if action == "remove":
-                    return cart_service.remove_cart_item(db, user, dish_id)
+                    return cart_service.remove_cart_item(db, user, dish_id, conversation_id=conv_id)
                 if action == "set_quantity":
                     return cart_service.update_cart_item(
-                        db, user, dish_id, quantity, max_total_inr=budget_cap
+                        db, user, dish_id, quantity, max_total_inr=budget_cap, conversation_id=conv_id
                     )
                 return cart_service.add_to_cart(
-                    db, user, dish_id, quantity, max_total_inr=budget_cap
+                    db, user, dish_id, quantity, max_total_inr=budget_cap, conversation_id=conv_id
                 )
             except (GuardrailViolation, cart_service.CartError) as exc:
                 raise ValueError(f"{exc.code}: {exc.message}") from exc
@@ -288,11 +301,12 @@ async def add_to_cart(
 )
 async def view_cart() -> CartOut:
     user_id = _current_user_id.get()
+    conv_id = _current_conversation_id.get()
 
     def _exec() -> CartOut:
         with SessionLocal() as db:
             user = _load_authenticated_user(db, user_id)
-            return cart_service.serialize_cart(db, user)
+            return cart_service.serialize_cart(db, user, conversation_id=conv_id)
 
     return await _run_mcp_tool("view_cart", _exec)
 
@@ -307,13 +321,16 @@ async def view_cart() -> CartOut:
 )
 async def preview_order(max_total_inr: float | None = None) -> OrderPreviewOutput:
     user_id = _current_user_id.get()
+    conv_id = _current_conversation_id.get()
     budget_cap = _effective_max_budget(max_total_inr)
 
     def _exec() -> OrderPreviewOutput:
         with SessionLocal() as db:
             user = _load_authenticated_user(db, user_id)
             try:
-                return order_service.preview_order(db, user, max_total_inr=budget_cap)
+                return order_service.preview_order(
+                    db, user, max_total_inr=budget_cap, conversation_id=conv_id
+                )
             except (GuardrailViolation, order_service.OrderError) as exc:
                 raise ValueError(f"{exc.code}: {exc.message}") from exc
 
@@ -335,6 +352,7 @@ async def place_order(
     max_total_inr: float | None = None,
 ) -> OrderOut:
     user_id = _current_user_id.get()
+    conv_id = _current_conversation_id.get()
     budget_cap = _effective_max_budget(max_total_inr)
 
     def _exec() -> OrderOut:
@@ -347,6 +365,7 @@ async def place_order(
                     confirmation_id,
                     high_value_confirmed=high_value_confirmed,
                     max_total_inr=budget_cap,
+                    conversation_id=conv_id,
                 )
             except (GuardrailViolation, order_service.OrderError) as exc:
                 raise ValueError(f"{exc.code}: {exc.message}") from exc
@@ -459,6 +478,15 @@ class MCPBearerAuthMiddleware:
             except ValueError:
                 logger.warning("Ignoring invalid %s header value", MAX_BUDGET_HEADER)
 
+        conv_id: str | None = None
+        raw_conv_id = headers.get(CONVERSATION_ID_HEADER, "").strip()
+        if raw_conv_id:
+            owns = await anyio.to_thread.run_sync(_conversation_belongs_to_user, user_id, raw_conv_id)
+            if owns:
+                conv_id = raw_conv_id
+            else:
+                logger.warning("Ignoring invalid/unowned %s header", CONVERSATION_ID_HEADER)
+
         patched_scope = dict(scope)
         patched_scope["path"] = "/"
         patched_scope["raw_path"] = b"/"
@@ -466,9 +494,11 @@ class MCPBearerAuthMiddleware:
 
         token_ctx = _current_user_id.set(user_id)
         budget_ctx = _current_max_budget_inr.set(max_budget)
+        conv_ctx = _current_conversation_id.set(conv_id)
         try:
             await self.app(patched_scope, receive, send)
         finally:
+            _current_conversation_id.reset(conv_ctx)
             _current_max_budget_inr.reset(budget_ctx)
             _current_user_id.reset(token_ctx)
 

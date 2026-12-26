@@ -8,14 +8,30 @@ from sqlalchemy.orm import Session, joinedload
 
 from app.config import get_settings
 from app.guardrails import (
+    ConversationConstraintState,
     GuardrailViolation,
     check_allergen_guardrail,
     check_budget_guardrail,
     check_diet_guardrail,
     check_restaurant_open,
+    is_dish_allowed_for_diet,
+    is_dish_safe_for_allergens,
+    normalize_allergens,
+    normalize_diet,
     requires_high_value_confirmation,
+    resolve_conversation_state,
+    stricter_diet,
 )
-from app.models import Cart, CartItem, Dish, OrderConfirmation, Restaurant, User
+from app.models import (
+    Cart,
+    CartItem,
+    Conversation,
+    ConversationMessage,
+    Dish,
+    OrderConfirmation,
+    Restaurant,
+    User,
+)
 from app.schemas import CartItemOut, CartOut
 from app.services.geo import calculate_delivery_eta_minutes, haversine_km, resolve_user_coords
 
@@ -79,7 +95,154 @@ def compute_totals(subtotal: float) -> tuple[float, float, float]:
     return round(delivery_fee, 2), tax, total
 
 
-def serialize_cart(db: Session, user: User, cart: Cart | None = None) -> CartOut:
+def get_active_session_constraints(
+    db: Session, user: User, conversation_id: str | None = None
+) -> ConversationConstraintState:
+    """Resolve strictest diet, allergens, budget, and pending intent for the explicit conversation.
+
+    When `conversation_id` is omitted and the user has multiple conversations with
+    differing constraints/intents, merge the strictest safety restrictions across all
+    conversations and mark `ambiguous_conversation=True` so order placement fails closed.
+    """
+    profile = user.profile
+    base_diet = normalize_diet(profile.diet if profile else "veg")
+    base_allergens = list(profile.allergens or []) if profile else []
+
+    if conversation_id:
+        conv = (
+            db.query(Conversation)
+            .filter(Conversation.id == conversation_id, Conversation.user_id == user.id)
+            .first()
+        )
+        messages: list[tuple[str, str, datetime | None]] = []
+        if conv is not None:
+            rows = (
+                db.query(ConversationMessage)
+                .filter(ConversationMessage.conversation_id == conv.id)
+                .order_by(ConversationMessage.created_at.asc())
+                .all()
+            )
+            messages = [(r.role, r.content, ensure_utc(r.created_at)) for r in rows]
+        return resolve_conversation_state(
+            messages,
+            profile_diet=base_diet,
+            profile_allergens=base_allergens,
+        )
+
+    convs = (
+        db.query(Conversation)
+        .filter(Conversation.user_id == user.id)
+        .order_by(Conversation.updated_at.desc())
+        .all()
+    )
+    if not convs:
+        return resolve_conversation_state([], profile_diet=base_diet, profile_allergens=base_allergens)
+
+    if len(convs) == 1:
+        rows = (
+            db.query(ConversationMessage)
+            .filter(ConversationMessage.conversation_id == convs[0].id)
+            .order_by(ConversationMessage.created_at.asc())
+            .all()
+        )
+        return resolve_conversation_state(
+            [(r.role, r.content, ensure_utc(r.created_at)) for r in rows],
+            profile_diet=base_diet,
+            profile_allergens=base_allergens,
+        )
+
+    # Multiple conversations without an explicit conversation_id -> fail closed if they differ!
+    states: list[ConversationConstraintState] = []
+    for conv in convs:
+        rows = (
+            db.query(ConversationMessage)
+            .filter(ConversationMessage.conversation_id == conv.id)
+            .order_by(ConversationMessage.created_at.asc())
+            .all()
+        )
+        states.append(
+            resolve_conversation_state(
+                [(r.role, r.content, ensure_utc(r.created_at)) for r in rows],
+                profile_diet=base_diet,
+                profile_allergens=base_allergens,
+            )
+        )
+
+    merged_diet = base_diet
+    merged_allergens = list(base_allergens)
+    budgets: set[float | None] = set()
+    diets: set[str] = set()
+    intents: set[tuple[int | None, str | None]] = set()
+    latest_intent_at: datetime | None = None
+    latest_restriction_at: datetime | None = None
+    latest_budget_change_at: datetime | None = None
+    for st in states:
+        merged_diet = stricter_diet(merged_diet, st.effective_diet)
+        merged_allergens.extend(st.effective_allergens)
+        budgets.add(st.active_budget_inr)
+        diets.add(st.effective_diet)
+        if st.pending_dish_phrase is not None or st.pending_quantity is not None:
+            intents.add((st.pending_quantity, st.pending_dish_phrase))
+        if st.latest_intent_at and (latest_intent_at is None or st.latest_intent_at > latest_intent_at):
+            latest_intent_at = st.latest_intent_at
+        if st.latest_restriction_at and (latest_restriction_at is None or st.latest_restriction_at > latest_restriction_at):
+            latest_restriction_at = st.latest_restriction_at
+        if st.latest_budget_change_at and (latest_budget_change_at is None or st.latest_budget_change_at > latest_budget_change_at):
+            latest_budget_change_at = st.latest_budget_change_at
+
+    non_none_budgets = [b for b in budgets if b is not None]
+    tightest_budget = min(non_none_budgets) if non_none_budgets else None
+    is_ambiguous = (
+        len(diets) > 1
+        or len(budgets) > 1
+        or len(intents) > 1
+        or any(st.budget_approved_only or st.budget_conflict_pending for st in states)
+    )
+    return ConversationConstraintState(
+        effective_diet=merged_diet,
+        effective_allergens=normalize_allergens(merged_allergens),
+        explicit_diet=merged_diet if merged_diet != base_diet else None,
+        active_budget_inr=tightest_budget,
+        budget_conflict_pending=any(st.budget_conflict_pending for st in states),
+        budget_approved_only=any(st.budget_approved_only for st in states),
+        latest_intent_at=latest_intent_at,
+        latest_restriction_at=latest_restriction_at,
+        latest_budget_change_at=latest_budget_change_at,
+        ambiguous_conversation=is_ambiguous,
+    )
+
+
+def find_cart_compatibility_issues(
+    cart: Cart, constraints: ConversationConstraintState
+) -> list[str]:
+    """Check existing cart items against active diet, allergens, and open status."""
+    reasons: list[str] = []
+    if cart.restaurant is not None and not cart.restaurant.is_open:
+        reasons.append(f"'{cart.restaurant.name}' is currently closed.")
+    for ci in cart.items:
+        dish = ci.dish
+        if not is_dish_allowed_for_diet(dish.veg_type, dish.jain_friendly, constraints.effective_diet):
+            reasons.append(
+                f"'{dish.name}' ({dish.veg_type}) conflicts with your active '{constraints.effective_diet}' dietary restriction. "
+                "Please remove or replace it before ordering."
+            )
+        safe_alg, conflicts = is_dish_safe_for_allergens(dish.allergens, constraints.effective_allergens)
+        if not safe_alg:
+            detail = "unknown allergen info" if conflicts == ["unknown_allergens"] else f"restricted allergen(s): {', '.join(conflicts)}"
+            reasons.append(
+                f"'{dish.name}' conflicts with your allergen restrictions ({detail}). "
+                "Please remove or replace it before ordering."
+            )
+    return reasons
+
+
+def serialize_cart(
+    db: Session,
+    user: User,
+    cart: Cart | None = None,
+    *,
+    conversation_id: str | None = None,
+) -> CartOut:
     cart = cart or get_or_create_cart(db, user)
     # Force reload of items & restaurant (expire_on_commit=False would otherwise serve cached items)
     cart = (
@@ -93,6 +256,9 @@ def serialize_cart(db: Session, user: User, cart: Cart | None = None) -> CartOut
         .first()
     )
     assert cart is not None
+
+    constraints = get_active_session_constraints(db, user, conversation_id=conversation_id)
+    blocking_reasons = find_cart_compatibility_issues(cart, constraints) if cart.items else []
 
     items_out: list[CartItemOut] = []
     subtotal = 0.0
@@ -156,7 +322,21 @@ def serialize_cart(db: Session, user: User, cart: Cart | None = None) -> CartOut
     active_conf_exp = None
     if active_conf is not None:
         exp = ensure_utc(active_conf.expires_at)
-        if exp is not None and exp > now:
+        conf_created = ensure_utc(active_conf.created_at)
+        stale_by_intent = (
+            constraints.latest_intent_at is not None
+            and conf_created is not None
+            and conf_created < constraints.latest_intent_at
+        )
+        stale_by_restriction = (
+            constraints.latest_restriction_at is not None
+            and conf_created is not None
+            and conf_created < constraints.latest_restriction_at
+        )
+        if blocking_reasons or stale_by_intent or stale_by_restriction:
+            invalidate_cart_confirmations(db, cart.id)
+            db.commit()
+        elif exp is not None and exp > now:
             active_conf_id = active_conf.id
             active_conf_exp = exp
 
@@ -177,6 +357,10 @@ def serialize_cart(db: Session, user: User, cart: Cart | None = None) -> CartOut
         requires_high_value_confirm=requires_high_value_confirmation(total),
         active_confirmation_id=active_conf_id,
         active_confirmation_expires_at=active_conf_exp,
+        order_blocked=bool(blocking_reasons),
+        blocking_reasons=blocking_reasons,
+        effective_diet=constraints.effective_diet,
+        effective_allergens=constraints.effective_allergens,
     )
 
 
@@ -187,8 +371,11 @@ def add_to_cart(
     quantity: int = 1,
     *,
     max_total_inr: float | None = None,
+    override_diet: str | None = None,
+    override_allergens: list[str] | None = None,
+    conversation_id: str | None = None,
 ) -> CartOut:
-    """Validate guardrails (including optional explicit budget cap) and add a dish to the cart."""
+    """Validate guardrails (including optional explicit budget cap & active chat restrictions) and add a dish."""
     if quantity < 1 or quantity > 50:
         raise CartError("INVALID_QUANTITY", "Quantity must be between 1 and 50.")
 
@@ -205,9 +392,9 @@ def add_to_cart(
     # Mandatory guardrails enforced strictly in backend code
     check_restaurant_open(restaurant.name, restaurant.is_open)
 
-    profile = user.profile
-    user_diet = profile.diet if profile else "veg"
-    user_allergens = profile.allergens if profile else []
+    constraints = get_active_session_constraints(db, user, conversation_id=conversation_id)
+    user_diet = override_diet or constraints.effective_diet
+    user_allergens = override_allergens if override_allergens is not None else constraints.effective_allergens
 
     check_diet_guardrail(dish.name, dish.veg_type, dish.jain_friendly, user_diet)
     check_allergen_guardrail(dish.name, dish.allergens, user_allergens)
@@ -256,7 +443,7 @@ def add_to_cart(
     cart.version += 1
     invalidate_cart_confirmations(db, cart.id)
     db.commit()
-    return serialize_cart(db, user, cart)
+    return serialize_cart(db, user, cart, conversation_id=conversation_id)
 
 
 def update_cart_item(
@@ -266,6 +453,7 @@ def update_cart_item(
     quantity: int,
     *,
     max_total_inr: float | None = None,
+    conversation_id: str | None = None,
 ) -> CartOut:
     """Update quantity of a dish in cart (quantity=0 removes it)."""
     cart = get_or_create_cart(db, user)
@@ -290,9 +478,9 @@ def update_cart_item(
             raise CartError("INVALID_QUANTITY", "Quantity must be between 0 and 50.")
         dish = existing_item.dish
         check_restaurant_open(dish.restaurant.name, dish.restaurant.is_open)
-        profile = user.profile
-        check_diet_guardrail(dish.name, dish.veg_type, dish.jain_friendly, profile.diet if profile else "veg")
-        check_allergen_guardrail(dish.name, dish.allergens, profile.allergens if profile else [])
+        constraints = get_active_session_constraints(db, user, conversation_id=conversation_id)
+        check_diet_guardrail(dish.name, dish.veg_type, dish.jain_friendly, constraints.effective_diet)
+        check_allergen_guardrail(dish.name, dish.allergens, constraints.effective_allergens)
 
         if max_total_inr is not None:
             projected_subtotal = 0.0
@@ -316,18 +504,20 @@ def update_cart_item(
     cart.version += 1
     invalidate_cart_confirmations(db, cart.id)
     db.commit()
-    return serialize_cart(db, user, cart)
+    return serialize_cart(db, user, cart, conversation_id=conversation_id)
 
 
-def remove_cart_item(db: Session, user: User, dish_id: str) -> CartOut:
-    return update_cart_item(db, user, dish_id, quantity=0)
+def remove_cart_item(
+    db: Session, user: User, dish_id: str, *, conversation_id: str | None = None
+) -> CartOut:
+    return update_cart_item(db, user, dish_id, quantity=0, conversation_id=conversation_id)
 
 
-def clear_cart(db: Session, user: User) -> CartOut:
+def clear_cart(db: Session, user: User, *, conversation_id: str | None = None) -> CartOut:
     cart = get_or_create_cart(db, user)
     db.query(CartItem).filter(CartItem.cart_id == cart.id).delete(synchronize_session=False)
     cart.restaurant_id = None
     cart.version += 1
     invalidate_cart_confirmations(db, cart.id)
     db.commit()
-    return serialize_cart(db, user, cart)
+    return serialize_cart(db, user, cart, conversation_id=conversation_id)

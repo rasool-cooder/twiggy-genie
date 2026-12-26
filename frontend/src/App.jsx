@@ -138,8 +138,13 @@ export default function App() {
     setActiveConversationId(convId)
     setMobileNav(false)
     try {
-      const detail = await api.getConversation(convId)
+      const [detail, c] = await Promise.all([
+        api.getConversation(convId),
+        api.getCart(convId),
+      ])
       setMessages(detail.messages || [])
+      setCart(c)
+      if (!c?.active_confirmation_id) setPreview(null)
     } catch (err) {
       setChatError(err.message)
     }
@@ -170,6 +175,7 @@ export default function App() {
       { id: tempAssistantId, role: 'assistant', content: '', tool_calls: [] },
     ])
 
+    let resolvedConvId = activeConversationId
     try {
       await streamChat(
         {
@@ -179,6 +185,7 @@ export default function App() {
         },
         (eventType, data) => {
           if (eventType === 'conversation') {
+            resolvedConvId = data.conversation_id
             setActiveConversationId(data.conversation_id)
             setConversations((prev) => {
               const exists = prev.some((c) => c.id === data.conversation_id)
@@ -241,7 +248,7 @@ export default function App() {
         }
       )
       // Sync cart/orders cleanly after turn completes
-      const [c, o] = await Promise.all([api.getCart(), api.listOrders()])
+      const [c, o] = await Promise.all([api.getCart(resolvedConvId), api.listOrders()])
       setCart(c)
       setOrders(o)
     } catch (err) {
@@ -257,7 +264,7 @@ export default function App() {
     setCartLoading(true)
     setCartError('')
     try {
-      const updated = await api.updateCartItem(dishId, qty)
+      const updated = await api.updateCartItem(dishId, qty, activeConversationId)
       setCart(updated)
       setPreview(null)
     } catch (err) {
@@ -271,7 +278,7 @@ export default function App() {
     setCartLoading(true)
     setCartError('')
     try {
-      const updated = await api.removeCartItem(dishId)
+      const updated = await api.removeCartItem(dishId, activeConversationId)
       setCart(updated)
       setPreview(null)
     } catch (err) {
@@ -285,7 +292,7 @@ export default function App() {
     setCartLoading(true)
     setCartError('')
     try {
-      const updated = await api.clearCart()
+      const updated = await api.clearCart(activeConversationId)
       setCart(updated)
       setPreview(null)
     } catch (err) {
@@ -299,9 +306,9 @@ export default function App() {
     setCartLoading(true)
     setCartError('')
     try {
-      const prev = await api.previewOrder()
+      const prev = await api.previewOrder(activeConversationId)
       setPreview(prev)
-      const c = await api.getCart()
+      const c = await api.getCart(activeConversationId)
       setCart(c)
     } catch (err) {
       setCartError(err.message)
@@ -314,9 +321,9 @@ export default function App() {
     setCartLoading(true)
     setCartError('')
     try {
-      const ord = await api.placeOrder(confirmationId, highValueConfirmed)
+      const ord = await api.placeOrder(confirmationId, highValueConfirmed, activeConversationId)
       setPreview(null)
-      const [c, o] = await Promise.all([api.getCart(), api.listOrders()])
+      const [c, o] = await Promise.all([api.getCart(activeConversationId), api.listOrders()])
       setCart(c)
       setOrders(o)
       setRightTab('orders')

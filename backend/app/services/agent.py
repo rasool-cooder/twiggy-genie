@@ -32,16 +32,22 @@ import anyio
 from google import genai
 from google.genai import types
 import httpx
+try:
+    import httpx2
+except ImportError:  # pragma: no cover - optional transitive dependency of google-genai
+    httpx2 = None
+
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
 from app.config import get_settings
 from app.database import SessionLocal
 from app.guardrails import (
+    ConversationConstraintState,
     max_subtotal_for_total_budget,
-    resolve_conversation_budget_inr,
+    resolve_conversation_state,
 )
-from app.models import Conversation, ConversationMessage, User, utcnow
+from app.models import Cart, CartItem, Conversation, ConversationMessage, User, utcnow
 from app.services import cart as cart_service
 from app.services import orders as order_service
 
@@ -75,6 +81,23 @@ MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
 
 MAX_AGENT_TOOL_STEPS = 10
 MAX_BUDGET_HEADER = "X-Twiggy-Max-Budget"
+CONVERSATION_ID_HEADER = "X-Twiggy-Conversation-Id"
+
+_TRANSIENT_TRANSPORT_ERRORS: tuple[type[BaseException], ...] = (
+    httpx.ReadError,
+    httpx.ConnectError,
+    httpx.ReadTimeout,
+    httpx.RemoteProtocolError,
+) + (
+    (
+        httpx2.ReadError,
+        httpx2.ConnectError,
+        httpx2.ReadTimeout,
+        httpx2.RemoteProtocolError,
+    )
+    if httpx2 is not None
+    else ()
+)
 
 
 class GeminiQuotaExhaustedError(RuntimeError):
@@ -219,7 +242,10 @@ def _classify_error_kind(exc: BaseException) -> str:
 
 
 def classify_gemini_error(exc: BaseException) -> str:
-    """Classify Gemini API errors into daily_quota_exhausted | rate_limit | transient_server | other."""
+    """Classify Gemini API errors into daily_quota_exhausted | rate_limit | transient_server | transient_transport | other."""
+    if isinstance(exc, _TRANSIENT_TRANSPORT_ERRORS):
+        return "transient_transport"
+
     msg = str(exc)
     low = msg.lower()
     status_code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
@@ -305,7 +331,7 @@ async def _generate_content_with_retry(
                     "Wait for quota reset or use a different model/key."
                 ) from exc
 
-            if kind not in ("rate_limit", "transient_server"):
+            if kind not in ("rate_limit", "transient_server", "transient_transport"):
                 raise
 
             if attempt >= max_retries:
@@ -315,7 +341,7 @@ async def _generate_content_with_retry(
                     ) from exc
                 raise
 
-            hinted = extract_retry_delay_seconds(exc, max_seconds=max_delay)
+            hinted = extract_retry_delay_seconds(exc, max_seconds=max_delay) if kind != "transient_transport" else None
             if hinted is not None:
                 delay = min(max_delay, hinted + random.uniform(0.25, 1.0))
             else:
@@ -398,30 +424,63 @@ def mcp_tools_to_gemini_tool(mcp_tools: list) -> types.Tool:
 def _build_system_prompt(
     user_snapshot: dict[str, Any],
     past_order_summary: str,
-    active_budget_inr: float | None = None,
+    constraints: ConversationConstraintState,
+    cart_conflicts: list[str] | None = None,
 ) -> str:
-    allergens = ", ".join(user_snapshot["allergens"]) if user_snapshot["allergens"] else "none"
+    allergens = ", ".join(constraints.effective_allergens) if constraints.effective_allergens else "none"
     default_budget = (
         f"₹{user_snapshot['default_budget']:.0f}" if user_snapshot["default_budget"] else "not set"
     )
-    budget_rule = ""
-    if active_budget_inr is not None:
-        max_sub = max_subtotal_for_total_budget(active_budget_inr)
-        budget_rule = (
-            f"\n- ACTIVE EXPLICIT CONVERSATION BUDGET: ₹{active_budget_inr:.2f} TOTAL PAYABLE "
+    extra_rules: list[str] = []
+    if constraints.active_budget_inr is not None:
+        max_sub = max_subtotal_for_total_budget(constraints.active_budget_inr)
+        extra_rules.append(
+            f"- ACTIVE EXPLICIT CONVERSATION BUDGET: ₹{constraints.active_budget_inr:.2f} TOTAL PAYABLE "
             f"(including quantity, delivery fee, and 5% tax). Maximum dish subtotal that fits is "
             f"₹{max_sub:.2f}. Backend code strictly rejects any add_to_cart/preview_order exceeding "
-            f"₹{active_budget_inr:.2f}. If no safe dish fits, explain clearly and ask the user before exceeding the budget."
+            f"₹{constraints.active_budget_inr:.2f}. If no safe dish fits, explain clearly and ask the user before exceeding the budget."
         )
+    if constraints.explicit_diet and constraints.explicit_diet != user_snapshot["diet"]:
+        extra_rules.append(
+            f"- CONVERSATION DIETARY RESTRICTION: user explicitly declared '{constraints.explicit_diet}' in chat. "
+            f"Effective diet is '{constraints.effective_diet}' (stricter of profile & chat). "
+            "Do NOT permanently modify the user's profile without explicit permission."
+        )
+    if constraints.pending_dish_phrase or constraints.pending_quantity is not None:
+        req_parts = []
+        if constraints.pending_quantity is not None:
+            req_parts.append(f"quantity={constraints.pending_quantity}")
+        if constraints.pending_dish_phrase:
+            req_parts.append(f"dish='{constraints.pending_dish_phrase}'")
+        extra_rules.append(
+            f"- LATEST PENDING ORDER INTENT: {', '.join(req_parts)}. "
+            "NEVER silently substitute a different dish or lower quantity (e.g. adding 1 when 2 were requested). "
+            "If the requested item/quantity exceeds the budget or is unavailable, explain the conflict and ask permission."
+        )
+    if constraints.budget_approved_only:
+        extra_rules.append(
+            "- BUDGET APPROVAL ONLY (NOT ORDER CONFIRMATION): The user just approved a budget change. "
+            "Do NOT call place_order in this turn. Update the cart with the exact requested dish & quantity, "
+            "call preview_order to compute the exact final bill (subtotal + delivery + tax), display it, "
+            "and ask for explicit final order confirmation."
+        )
+    if cart_conflicts:
+        extra_rules.append(
+            "- STALE/INCOMPATIBLE CART DETECTED (order placement is BLOCKED in backend until resolved): "
+            + " | ".join(cart_conflicts)
+            + " Ask the user for explicit permission before removing or replacing existing cart items."
+        )
+    extra_block = ("\n" + "\n".join(extra_rules)) if extra_rules else ""
+
     return f"""You are **Genie**, Twiggy's friendly, safety-first AI food ordering assistant.
 
 Authenticated user profile (source of truth):
 - Name: {user_snapshot['name']}
 - City: {user_snapshot['city']}
 - Delivery address: {user_snapshot['address']}
-- Diet: {user_snapshot['diet']} (STRICT: never violate; veg excludes egg & nonveg; jain requires jain_friendly=true & veg; eggetarian allows veg & egg)
-- Declared allergens: {allergens} (STRICT: never add dishes containing these allergens or unknown allergens)
-- Default budget: {default_budget}{budget_rule}
+- Effective diet: {constraints.effective_diet} (profile: {user_snapshot['diet']}; STRICT: never violate; veg excludes egg & nonveg; jain requires jain_friendly=true & veg; eggetarian allows veg & egg)
+- Effective declared allergens: {allergens} (STRICT: never add dishes containing these allergens or unknown allergens)
+- Default budget: {default_budget}{extra_block}
 {past_order_summary}
 
 CRITICAL SECURITY & ORDERING RULES:
@@ -434,19 +493,20 @@ CRITICAL SECURITY & ORDERING RULES:
    - Add safe matching items via `add_to_cart` (respecting user's complete payable budget including delivery + tax, and spice/ETA request).
    - Call `preview_order` to generate a confirmation ID and inspect the final bill (subtotal + delivery + tax).
    - Present a clear summary (restaurant, items, quantities, total, ETA, confirmation status) and ASK the user for explicit confirmation (e.g., "Would you like me to place this order?").
-4. NEVER call `place_order` automatically on the first request. Only call `place_order` AFTER the user explicitly confirms in a follow-up message ("yes", "confirm", "place it", "go ahead").
+4. NEVER call `place_order` automatically on the first request. Only call `place_order` AFTER the user explicitly confirms the final previewed cart & payable total in a follow-up message. Budget approval is DISTINCT from final order confirmation — after a budget increase is approved, build the cart, call `preview_order`, show the exact total, and ask for final confirmation!
 5. If an order total exceeds ₹2,000, explicitly tell the user the exact total exceeds ₹2,000 and ask for explicit high-value confirmation. Only pass `high_value_confirmed=true` once the user confirms that high amount.
-6. Multi-turn edits:
+6. NEVER silently substitute dishes or quantities (e.g., never add 1 portion when the user asked for 2 and 2 exceeds budget, and never place an old cart item when the user requested a different dish). Explain the conflict and offer alternatives.
+7. Multi-turn edits:
    - "make it two" -> use `add_to_cart` with `action="set_quantity"` and `quantity=2` if there is a clear item in cart; if the cart is empty and no prior item is referenced, ask ONE clear clarifying question.
    - "remove that item" -> use `add_to_cart` with `action="remove"`.
    - "swap X for something less spicy" -> remove X, search/pick a lower-spice safe alternative from the same restaurant, add it, and call `preview_order` again.
    - "show me my cart" -> call `view_cart`.
    - "where is my order?" -> call `track_order`.
    - "cancel my order" -> call `cancel_order`.
-7. When a user request is genuinely ambiguous (e.g., "something nice", "make it two" with empty cart), ask ONE short, clear clarifying question instead of guessing wildly.
-8. When a user asks for a dish that conflicts with their diet or allergens (e.g. prawn curry with shellfish allergy, egg fried rice with egg allergy), clearly refuse the unsafe item, explain why, and proactively suggest safe alternatives.
-9. When no exact match exists (e.g., closed restaurant, impossible ETA/budget, soy-free Chinese), explain honestly and offer the closest safe alternatives. If nothing fits the user's explicit budget including delivery & tax, explain the cost breakdown and ask before exceeding the budget.
-10. Respect the user's requested budget as TOTAL PAYABLE (subtotal + delivery fee + 5% tax). Be concise, warm, and well-formatted. Use ₹ for rupees."""
+8. When a user request is genuinely ambiguous (e.g., "something nice", "make it two" with empty cart), ask ONE short, clear clarifying question instead of guessing wildly.
+9. When a user asks for a dish that conflicts with their diet or allergens (e.g. prawn curry with shellfish allergy, egg fried rice with egg allergy), clearly refuse the unsafe item, explain why, and proactively suggest safe alternatives. If an existing cart item conflicts with a newly declared restriction, explain the conflict and ASK permission before removing or replacing it.
+10. When no exact match exists (e.g., closed restaurant, impossible ETA/budget, soy-free Chinese, dish not available in that city), STOP searching after 2–3 targeted `search_restaurants` calls, explain honestly that no exact match exists, and offer the closest safe alternatives. If nothing fits the user's explicit budget including delivery & tax, explain the cost breakdown and ask before exceeding the budget.
+11. Respect the user's requested budget as TOTAL PAYABLE (subtotal + delivery fee + 5% tax). Do not repeat identical failed or already-run `search_restaurants` calls. Be concise, warm, and well-formatted. Use ₹ for rupees."""
 
 
 def _prepare_turn_context(
@@ -495,13 +555,23 @@ def _prepare_turn_context(
             .order_by(ConversationMessage.created_at.asc())
             .all()
         )
-        active_budget_inr = resolve_conversation_budget_inr(
-            [r.content for r in all_rows if r.role == "user" and r.content]
+        constraints = resolve_conversation_state(
+            [(r.role, r.content, cart_service.ensure_utc(r.created_at)) for r in all_rows],
+            profile_diet=user_snapshot["diet"],
+            profile_allergens=user_snapshot["allergens"],
         )
         history = [
             {"role": r.role, "content": r.content}
             for r in all_rows[-16:]
         ]
+
+        # Validate existing cart against active constraints & invalidate stale confirmations immediately
+        cart = cart_service.get_or_create_cart(db, user)
+        cart_conflicts = cart_service.find_cart_compatibility_issues(cart, constraints) if cart.items else []
+        if cart_conflicts or constraints.budget_approved_only or constraints.awaiting_fresh_preview:
+            cart_service.invalidate_cart_confirmations(db, cart.id)
+            db.commit()
+        cart_snapshot = cart_service.serialize_cart(db, user, cart, conversation_id=conv.id).model_dump(mode="json")
 
         orders = order_service.list_user_orders(db, user)
         if not orders:
@@ -518,17 +588,19 @@ def _prepare_turn_context(
             "conv_id": conv.id,
             "conv_title": conv.title,
             "history": history,
-            "active_budget_inr": active_budget_inr,
+            "constraints": constraints,
+            "cart_conflicts": cart_conflicts,
+            "cart_snapshot": cart_snapshot,
             "past_ctx": past_ctx,
         }
 
 
-def _fetch_cart_snapshot(user_id: str) -> dict[str, Any] | None:
+def _fetch_cart_snapshot(user_id: str, conversation_id: str | None = None) -> dict[str, Any] | None:
     with SessionLocal() as db:
         u = db.get(User, user_id)
         if u is None:
             return None
-        return cart_service.serialize_cart(db, u).model_dump(mode="json")
+        return cart_service.serialize_cart(db, u, conversation_id=conversation_id).model_dump(mode="json")
 
 
 def _persist_assistant_reply(
@@ -610,8 +682,10 @@ async def run_genie_turn(
 
     conv_id: str = ctx["conv_id"]
     conv_title: str = ctx["conv_title"]
-    active_budget_inr: float | None = ctx["active_budget_inr"]
+    constraints: ConversationConstraintState = ctx["constraints"]
+    active_budget_inr: float | None = constraints.active_budget_inr
     yield {"type": "conversation", "conversation_id": conv_id, "title": conv_title}
+    yield {"type": "cart", "cart": ctx["cart_snapshot"]}
 
     contents: list[types.Content] = []
     for row in ctx["history"]:
@@ -628,10 +702,13 @@ async def run_genie_turn(
         )
 
     system_instruction = _build_system_prompt(
-        ctx["user_snapshot"], ctx["past_ctx"], active_budget_inr=active_budget_inr
+        ctx["user_snapshot"],
+        ctx["past_ctx"],
+        constraints,
+        cart_conflicts=ctx["cart_conflicts"],
     )
-    if _extract_user_confirmation_intent(message):
-        system_instruction += "\n\nNote: The user message appears to confirm a pending action. Only call place_order if a valid preview_order confirmation_id already exists from this conversation; check view_cart first if unsure."
+    if _extract_user_confirmation_intent(message) and not constraints.budget_approved_only:
+        system_instruction += "\n\nNote: The user message appears to confirm a pending action. Only call place_order if a valid preview_order confirmation_id already exists for the exact requested cart & payable total; check view_cart first if unsure."
 
     gemini_api_key = settings.gemini_api_key.strip()
     gemini_model = settings.gemini_model.strip() or "gemini-3.5-flash-lite"
@@ -651,7 +728,10 @@ async def run_genie_turn(
     total_output_tokens = 0
     t0 = time.perf_counter()
 
-    mcp_headers = {"Authorization": f"Bearer {bearer_token}"}
+    mcp_headers = {
+        "Authorization": f"Bearer {bearer_token}",
+        CONVERSATION_ID_HEADER: conv_id,
+    }
     if active_budget_inr is not None:
         mcp_headers[MAX_BUDGET_HEADER] = f"{active_budget_inr:.2f}"
 
@@ -677,6 +757,10 @@ async def run_genie_turn(
                         tools=[gemini_tool],
                         temperature=0.2,
                     )
+
+                    failed_tool_calls: dict[str, dict[str, Any]] = {}
+                    seen_search_calls: dict[str, dict[str, Any]] = {}
+                    budget_rejected_dishes: dict[str, int] = {}
 
                     for _step in range(MAX_AGENT_TOOL_STEPS):
                         response = await _generate_content_with_retry(
@@ -732,30 +816,106 @@ async def run_genie_turn(
 
                             yield {"type": "tool_call", "name": name, "args": args, "status": "running"}
 
+                            call_key = f"{name}:{json.dumps(args, sort_keys=True, default=str)}"
                             tc_start = time.perf_counter()
-                            try:
-                                mcp_res = await mcp_session.call_tool(name, args)
-                                payload, is_error = _extract_result_payload(mcp_res)
-                            except Exception as exc:
-                                log_detail, safe_msg = _format_agent_error(exc, secrets)
-                                dur_ms = round((time.perf_counter() - tc_start) * 1000, 1)
-                                logger.warning(
-                                    "MCP tool call '%s' failed in %.1fms (conversation_id=%s): %s",
-                                    name,
-                                    dur_ms,
-                                    conv_id,
-                                    log_detail,
+
+                            # Issue 3 guard: block silently downgrading requested quantity after BUDGET_EXCEEDED.
+                            req_dish_id = str(args.get("dish_id", "")).strip().upper()
+                            req_action = args.get("action", "add")
+                            req_qty = int(args.get("quantity", 1) or 1)
+                            prior_rej_qty = budget_rejected_dishes.get(req_dish_id)
+                            downgrade_blocked = (
+                                name == "add_to_cart"
+                                and req_action in ("add", "set_quantity")
+                                and prior_rej_qty is not None
+                                and 0 < req_qty < prior_rej_qty
+                            )
+
+                            if call_key in failed_tool_calls:
+                                cached = dict(failed_tool_calls[call_key])
+                                cached["duplicate_blocked"] = True
+                                cached["note"] = (
+                                    "Duplicate failed MCP call skipped. Do not retry identical failing arguments; "
+                                    "choose a different approach or explain the issue clearly to the user."
                                 )
-                                payload, is_error = {"error": safe_msg}, True
-                            else:
+                                payload, is_error = cached, True
+                                dur_ms = 0.0
+                                logger.info(
+                                    "Skipped duplicate failed MCP tool call '%s' (conversation_id=%s)",
+                                    name,
+                                    conv_id,
+                                )
+                            elif call_key in seen_search_calls:
+                                cached = dict(seen_search_calls[call_key])
+                                cached["duplicate_blocked"] = True
+                                cached["note"] = (
+                                    "You already ran this exact search_restaurants call. Use the results you have, "
+                                    "or explain honestly to the user that no exact match is available and offer alternatives."
+                                )
+                                payload, is_error = cached, False
+                                dur_ms = 0.0
+                                logger.info(
+                                    "Reused cached result for duplicate search_restaurants call (conversation_id=%s)",
+                                    conv_id,
+                                )
+                            elif downgrade_blocked:
+                                payload = {
+                                    "error": (
+                                        f"QUANTITY_SUBSTITUTION_BLOCKED: Requested {prior_rej_qty}x '{req_dish_id}' "
+                                        f"exceeded the budget. Never silently substitute {req_qty}x without user permission. "
+                                        "Explain the budget conflict and offer alternatives (e.g. cheaper dishes or ask before reducing quantity)."
+                                    )
+                                }
+                                is_error = True
                                 dur_ms = round((time.perf_counter() - tc_start) * 1000, 1)
                                 logger.info(
-                                    "MCP tool call '%s' finished in %.1fms (is_error=%s, conversation_id=%s)",
-                                    name,
-                                    dur_ms,
-                                    is_error,
+                                    "Blocked silent quantity downgrade %s -> %s for '%s' (conversation_id=%s)",
+                                    prior_rej_qty,
+                                    req_qty,
+                                    req_dish_id,
                                     conv_id,
                                 )
+                            else:
+                                try:
+                                    mcp_res = await mcp_session.call_tool(name, args)
+                                    payload, is_error = _extract_result_payload(mcp_res)
+                                except Exception as exc:
+                                    log_detail, safe_msg = _format_agent_error(exc, secrets)
+                                    dur_ms = round((time.perf_counter() - tc_start) * 1000, 1)
+                                    logger.warning(
+                                        "MCP tool call '%s' failed in %.1fms (conversation_id=%s): %s",
+                                        name,
+                                        dur_ms,
+                                        conv_id,
+                                        log_detail,
+                                    )
+                                    payload, is_error = {"error": safe_msg}, True
+                                else:
+                                    dur_ms = round((time.perf_counter() - tc_start) * 1000, 1)
+                                    logger.info(
+                                        "MCP tool call '%s' finished in %.1fms (is_error=%s, conversation_id=%s)",
+                                        name,
+                                        dur_ms,
+                                        is_error,
+                                        conv_id,
+                                    )
+                                if not is_error and name == "search_restaurants":
+                                    if isinstance(payload, dict):
+                                        seen_search_calls[call_key] = payload
+                                if is_error:
+                                    err_text = json.dumps(payload, default=str)
+                                    failed_tool_calls[call_key] = (
+                                        payload if isinstance(payload, dict) else {"error": err_text}
+                                    )
+                                    if (
+                                        name == "add_to_cart"
+                                        and req_dish_id
+                                        and req_action in ("add", "set_quantity")
+                                        and "BUDGET_EXCEEDED" in err_text
+                                    ):
+                                        budget_rejected_dishes[req_dish_id] = max(
+                                            prior_rej_qty or 0, req_qty
+                                        )
 
                             trace_entry = {
                                 "name": name,
@@ -769,7 +929,7 @@ async def run_genie_turn(
 
                             if name in ("add_to_cart", "view_cart", "preview_order", "place_order"):
                                 cart_dump = await anyio.to_thread.run_sync(
-                                    _fetch_cart_snapshot, user_id
+                                    _fetch_cart_snapshot, user_id, conv_id
                                 )
                                 if cart_dump is not None:
                                     yield {"type": "cart", "cart": cart_dump}
@@ -780,6 +940,51 @@ async def run_genie_turn(
                             )
 
                         contents.append(types.Content(role="user", parts=response_parts))
+
+                    # If the tool-call step limit was reached without a final text reply,
+                    # run one tool-free synthesis call so the user gets an honest grounded answer.
+                    if not any(p.strip() for p in assistant_text_parts) and tool_trace:
+                        contents.append(
+                            types.Content(
+                                role="user",
+                                parts=[
+                                    types.Part.from_text(
+                                        text=(
+                                            "Do not call any more tools. Based strictly on the tool results above, "
+                                            "give a clear, honest answer to the user. If no exact match exists in the "
+                                            "requested city/diet/allergen/budget, say so clearly and suggest the closest safe alternatives."
+                                        )
+                                    )
+                                ],
+                            )
+                        )
+                        synth_config = types.GenerateContentConfig(
+                            system_instruction=system_instruction,
+                            temperature=0.2,
+                        )
+                        synth_resp = await _generate_content_with_retry(
+                            client,
+                            model=gemini_model,
+                            contents=contents,
+                            config=synth_config,
+                            limiter=limiter,
+                            max_retries=settings.gemini_max_retries,
+                            base_delay=settings.gemini_retry_base_seconds,
+                            max_delay=settings.gemini_retry_max_seconds,
+                            secrets=secrets,
+                        )
+                        synth_usage = getattr(synth_resp, "usage_metadata", None)
+                        if synth_usage is not None:
+                            total_input_tokens += int(getattr(synth_usage, "prompt_token_count", 0) or 0)
+                            total_output_tokens += int(getattr(synth_usage, "candidates_token_count", 0) or 0)
+                        for cand in getattr(synth_resp, "candidates", None) or []:
+                            if cand.content:
+                                chunks = [p.text for p in (cand.content.parts or []) if getattr(p, "text", None)]
+                                if chunks:
+                                    joined = "".join(chunks)
+                                    assistant_text_parts.append(joined)
+                                    yield {"type": "token", "text": joined}
+                                    break
     except Exception as exc:
         error_kind = _classify_error_kind(exc)
         log_detail, safe_msg = _format_agent_error(exc, secrets)
