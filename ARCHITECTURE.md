@@ -140,7 +140,7 @@ All 5 mandatory guardrails live in `backend/app/guardrails.py` and run on every 
 - **Direct ASGI Route for `/mcp`**: Avoids Starlette's default `307 Temporary Redirect` from `/mcp` to `/mcp/`, which can break strict MCP HTTP clients on `POST`.
 - **Non-blocking Async MCP Tools**: All 8 MCP tools and auth lookups offload synchronous SQLAlchemy work via `anyio.to_thread.run_sync(...)` with duration and secret-redacted exception logging.
 - **Gemini Rate Limiting & Transport Retries**: `AsyncRateLimiter` (default `12 RPM` sliding window, per-loop `asyncio.Lock`, non-blocking `await asyncio.sleep()`) gates every `generate_content` call. `_generate_content_with_retry()` applies bounded exponential backoff with jitter and `Retry-After`/`retryDelay` parsing for temporary `429`s, `5xx`s, and transient `httpx`/`httpx2` transport errors (`ReadError`, `ConnectError`, `ReadTimeout`, `RemoteProtocolError`), fast-fails on daily quota exhaustion (`500 RPD` free tier), and never retries cart mutations or order placements.
-- **Latest Verified Metrics (`2026-12-26`)**: **53/53 pytest tests passed** (`15.72s`), frontend `vite build` passed. Full 25-intent eval on isolated SQLite (`gemini-3.5-flash-lite`): **80.0% (20/25)**, `0` violations, `5` daily free-tier `quota_exhausted`, `0` RPM/timeout/task failures (`evaluations/latest_report.json`); prior pre-quota run achieved **96.0% (24/25)** with `0` violations (`evaluations/eval_report_post_prod_fixes.json`).
+- **Latest Verified Metrics (`2026-12-26`)**: **53/53 pytest tests passed** (`15.72s`), frontend `vite build` passed. Final 25-intent eval on isolated SQLite (`gemini-3.5-flash-lite`, strict outcome checks): **100.0% (25/25)**, `0` violations, `0` quota/RPM/timeout/task failures, `3.88` avg tool calls, `22,705.8 ms` avg latency, `$0.077916` total est. cost (`$0.003117` avg/intent, `$0.00` actual free-tier billing) in `evaluations/latest_report.json`. This final report combines the original 20 passing intents with 5 quota-blocked intents (#20–#24) resumed cleanly after the daily quota reset. Prior run before `httpx2` retry fix achieved **96.0% (24/25)** with `0` violations (`evaluations/eval_report_post_prod_fixes.json`).
 - **Known Limitations**: Free-tier daily quota (500 RPD), regex-based natural-language intent/diet extraction outside standard phrasings, and Render Free idle spin-down latency.
 
 ## 9. Free-Tier Deployment
@@ -173,8 +173,9 @@ The frontend's `VITE_API_BASE_URL` is a Vercel build-time variable and is used
 for REST calls, chat SSE, and order-status SSE. Render Free may spin down while
 idle; Neon is the durable store, not the Render filesystem.
 
-Production backend deployment:
-- API Base: `https://twiggy-genie-api-4yrj.onrender.com`
+Production deployment:
+- Frontend (Vercel): `https://twiggy-genie-opal.vercel.app`
+- Backend API (Render): `https://twiggy-genie-api-4yrj.onrender.com`
 - Health: `https://twiggy-genie-api-4yrj.onrender.com/health`
 - MCP: `https://twiggy-genie-api-4yrj.onrender.com/mcp` (Bearer JWT required)
-- Frontend (Vercel): configured via `VITE_API_BASE_URL` and matched in Render `CORS_ORIGINS`.
+- GitHub: `https://github.com/rasool-cooder/twiggy-genie`

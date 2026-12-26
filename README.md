@@ -7,6 +7,8 @@ Twiggy Genie consists of three tightly integrated components sharing one busines
 2. **Twiggy MCP Server** (Official Python MCP SDK `FastMCP`, Streamable HTTP at `/mcp`, Bearer JWT auth, exact 8 tools)
 3. **Genie Web Application** (React + Vite + JavaScript + Tailwind CSS, SSE streaming chat, visible MCP tool-call trace, live cart panel, live SSE order tracking)
 
+> **Simulation note:** All restaurants, menus, ordering, payments, and delivery tracking are **simulated** using the supplied `twiggy_genie_v1` contest dataset. No real food orders or financial transactions are processed.
+
 See [ARCHITECTURE.md](./ARCHITECTURE.md) for diagrams, schema details, security boundaries, and trade-offs.
 
 ---
@@ -247,33 +249,34 @@ cd backend
 .\.venv\Scripts\python.exe ..\evaluations\run_evals.py --mode full --limit 25 --start-server --resume
 ```
 
-### Actual Measured Results — `full` mode (latest run, strict outcome checks)
+### Actual Measured Results (`full` mode — 25 supplied intents)
 
-Saved in [evaluations/latest_report.json](./evaluations/latest_report.json) on `2026-12-26`:
+Saved in [evaluations/latest_report.json](./evaluations/latest_report.json) (`timestamp_utc`: `2026-12-26T09:29:03.724091+00:00`). This is **not** a single uninterrupted run: **20 intents initially passed**, and the **5 quota-blocked intents (#20–#24)** were successfully resumed with `--resume --retry-errors` after the free-tier daily quota reset.
 
 | Metric | Value |
 | --- | --- |
 | Mode | `full` (real Gemini + real `/mcp` Streamable HTTP on isolated SQLite DB) |
-| Model | `gemini-3.5-flash-lite` (12 RPM async rate limiter, `v1` API) |
-| Intents evaluated | 25 |
-| Task success rate | **80.0% (20/25)** *(20/20 non-quota intents passed, incl. Intent #15 in 4 calls)* |
+| Model | `gemini-3.5-flash-lite` |
+| Task success | **100% (25/25)** |
 | Constraint violations | **0** |
-| Quota errors (`daily 500 RPD`) | **5** (Intents #20–#24 hit free-tier daily quota; fast-failed without retry) |
-| Rate limit errors (RPM) | **0** |
+| Quota errors | **0** |
+| Rate-limit errors | **0** |
 | Timeouts | **0** |
 | Task failures | **0** |
-| Avg MCP tool calls | 3.16 |
-| Avg latency | 19,482.6 ms (includes 12 RPM pacing) |
-| Total estimated AI cost | `$0.055103` (`$0.002204` / intent avg) |
+| Average MCP tool calls | `3.88` |
+| Average latency | `22,705.8 ms` *(includes 12 RPM pacing)* |
+| Total estimated AI cost | `$0.077916` |
+| Average estimated cost | `$0.003117` per intent |
+| Actual reported free-tier billing | `$0.00` |
 
-> **Quota & honesty note:** During this third 25-intent run of the day, Gemini's free-tier daily cap (`GenerateRequestsPerDayPerProjectPerModel-FreeTier`, limit: 500 requests/day) was reached at Intent #20. Those 5 intents are recorded honestly as `quota_exhausted` (not skipped or softened). Intent #15 (`chicken biryani for two` in Delhi, where the dataset has no biryani) now completes honestly in **4 tool calls** instead of hitting the 10-step limit.
->
-> **Previous measured full runs (same day, before free-tier daily cap):**
-> - Post-production-fixes run ([evaluations/eval_report_post_prod_fixes.json](./evaluations/eval_report_post_prod_fixes.json)): **96.0% (24/25)**, `0` violations, `0` quota/RPM/timeout errors, `1` transient `httpx2.ReadError` on Intent #9 (now retried in `_generate_content_with_retry()`).
-> - Initial full 25-intent run (prior to stricter fallback-reply checks): **100.0% (25/25)**, `0` violations, `$0.090908` est. cost.
-> - Deterministic `mcp-guardrails` run (`2026-12-22`): **100.0% (40/40)**, `0` violations, `2.75` avg tool calls, `676.5 ms` avg latency, `$0.000000` cost.
+> **Cost & outcome notes:**
+> - Estimated token costs above are calculated using the configured fallback rate (`$0.15` / `$0.60` per 1M input/output tokens); actual reported free-tier billing was `$0.00`.
+> - Strict outcome checks were enforced: Intent #15 (`chicken biryani for two` in Delhi, no biryani in dataset) completed honestly in **4 tool calls**; Intent #20 (`a dessert under 150` in Mumbai, no dessert ≤ ₹150 in dataset) completed honestly in **8 tool calls**; Intent #22 (`chicken biryani for two` in Hyderabad, `₹508.80`) used the tool-free final synthesis call after hitting step 10 to present the complete order summary.
 
-> **Cost note:** Token costs above are computed with the configured fallback rate (`$0.15` / `$0.60` per 1M input/output tokens) for estimation; free-tier requests incurred `$0.00` actual billing.
+### Evaluation History
+
+- **Post-production-fixes full run** ([evaluations/eval_report_post_prod_fixes.json](./evaluations/eval_report_post_prod_fixes.json), `2026-12-25T23:34:04.815631+00:00`): `gemini-3.5-flash-lite`, **96.0% (24/25)**, `0` constraint violations, `0` quota/rate-limit/timeout errors, `1` task failure (transient `httpx2.ReadError` on Intent #9, prior to adding transport retries), `4.48` avg tool calls, `24,676.6 ms` avg latency, `$0.092867` total estimated cost (`$0.003715` avg).
+- **Deterministic guardrail run** (`mcp-guardrails`, `2026-12-22`): **100.0% (40/40)**, `0` constraint violations, `2.75` avg tool calls, `676.5 ms` avg latency, `$0.000000` cost.
 
 ---
 
@@ -282,14 +285,15 @@ Saved in [evaluations/latest_report.json](./evaluations/latest_report.json) on `
 - **Order confirmation & stale preview protection:** `place_order` validates not only cart hash/version/total/expiry, but also rejects confirmations that predate a newer intent, budget change, or dietary/allergen restriction, distinguishes budget-increase approval from final order confirmation (`BUDGET_APPROVAL_NOT_ORDER_CONFIRMATION`), and blocks item/quantity substitution (`ORDER_INTENT_MISMATCH`).
 - **Conversation-level budget & dietary constraints:** Explicit `conversation_id` is propagated through REST (`?conversation_id=...`), MCP (`X-Twiggy-Conversation-Id`), and frontend API calls. Stricter dietary & allergen rules accumulate across turns without silently mutating the user's saved profile. If multiple conversations exist with differing rules and `conversation_id` is omitted, `place_order` fails closed (`AMBIGUOUS_CONVERSATION_STATE`).
 - **Gemini rate limiting & transport retries:** Generation calls (including tool-calling steps) pass through an `AsyncRateLimiter` (default `12 RPM`) with bounded exponential backoff, jitter, `Retry-After`/`retryDelay` parsing, fast-fail on daily quota exhaustion, and retries on transient `httpx`/`httpx2` transport failures (`ReadError`, `ConnectError`, `ReadTimeout`, `RemoteProtocolError`). Cart mutations and order placements are never retried automatically.
-- **Known limitations:** Free-tier Gemini imposes a 500 RPD quota per project/model (exhausted near the end of repeated eval runs). Natural-language constraint extraction uses regex patterns, so unusual phrasings rely on the LLM plus backend confirmation checks. Render Free web services spin down when idle (first request may be slow).
+- **Known limitations:** Ordering and delivery are simulated using the supplied contest dataset. Free-tier Gemini imposes a 500 RPD quota per project/model (exhausted near the end of repeated eval runs). Natural-language constraint extraction uses regex patterns, so unusual phrasings rely on the LLM plus backend confirmation checks. Render Free web services spin down when idle (first request may be slow).
 
 ## Production Deployment URLs
 
-- **Backend API:** `https://twiggy-genie-api-4yrj.onrender.com`
-- **Health Check:** `https://twiggy-genie-api-4yrj.onrender.com/health`
-- **Remote MCP Endpoint:** `https://twiggy-genie-api-4yrj.onrender.com/mcp` *(requires Bearer JWT)*
-- **Frontend (Vercel):** Set `VITE_API_BASE_URL=https://twiggy-genie-api-4yrj.onrender.com` and configure `CORS_ORIGINS` on Render to match your exact Vercel deployment origin (`https://<your-vercel-project>.vercel.app`).
+- **Frontend (Vercel):** https://twiggy-genie-opal.vercel.app
+- **Backend API (Render):** https://twiggy-genie-api-4yrj.onrender.com
+- **Health Check:** https://twiggy-genie-api-4yrj.onrender.com/health
+- **Remote MCP Endpoint:** https://twiggy-genie-api-4yrj.onrender.com/mcp *(requires Bearer JWT)*
+- **GitHub Repository:** https://github.com/rasool-cooder/twiggy-genie
 
 ---
 
@@ -349,7 +353,7 @@ service; it does not provision a database or any paid resource.
    - `JWT_SECRET_KEY` is generated by the Blueprint. Do not replace it with a
      checked-in value.
 3. Deploy and wait for `/health` to pass. Copy the assigned Render service URL
-   (for example `https://<service>.onrender.com`).
+   (deployed at `https://twiggy-genie-api-4yrj.onrender.com`).
 4. Do not set `MCP_SERVER_URL` or `PORT` manually on Render. Render supplies
    `PORT`; Uvicorn binds to `0.0.0.0:$PORT`, and the Genie agent's default MCP
    URL is resolved at runtime as `http://127.0.0.1:$PORT/mcp`. This keeps the
@@ -363,20 +367,21 @@ service; it does not provision a database or any paid resource.
    Use build command `npm run build` and output directory `dist`.
 3. Add `VITE_API_BASE_URL` as an environment variable for the deployment
    environments you use, with the Render service origin only (no `/api` suffix
-   or trailing slash), e.g. `https://<service>.onrender.com`.
-4. Deploy and copy the Vercel production origin, e.g.
-   `https://<project>.vercel.app`. `frontend/vercel.json` keeps SPA routes
+   or trailing slash): `https://twiggy-genie-api-4yrj.onrender.com`.
+4. Deploy and copy the Vercel production origin
+   (`https://twiggy-genie-opal.vercel.app`). `frontend/vercel.json` keeps SPA routes
    working. REST requests, chat SSE, and order-status SSE all build their URLs
    from `VITE_API_BASE_URL`.
 
 ### 5. Finish CORS and smoke-test
 
-1. In Render, replace `CORS_ORIGINS` with the exact Vercel origin. Add any
+1. In Render, replace `CORS_ORIGINS` with the exact Vercel origin
+   (`https://twiggy-genie-opal.vercel.app`). Add any
    additional preview or custom origins as comma-separated exact origins.
 2. Save the environment change and let Render redeploy.
 3. Open the Vercel app, sign up or log in, and verify catalog/cart/order flows
    and streaming chat. Confirm `/health` reports the service healthy and use an
-   authenticated MCP client against `https://<service>.onrender.com/mcp` to
+   authenticated MCP client against `https://twiggy-genie-api-4yrj.onrender.com/mcp` to
    verify all eight tools.
 
 **Free-tier behavior:** Render Free services can spin down while idle, so the
