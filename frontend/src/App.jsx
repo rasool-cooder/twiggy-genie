@@ -231,16 +231,32 @@ export default function App() {
             )
             if (data.name === 'preview_order' && !data.is_error && data.result?.confirmation_id) {
               setPreview(data.result)
+              setCartError('')
+            }
+            if (data.name === 'place_order' && data.is_error) {
+              const errStr = JSON.stringify(data.result || '')
+              if (/INVALIDATED|EXPIRED|STALE_CONFIRMATION|MISMATCH|BUDGET_APPROVAL/.test(errStr)) {
+                setPreview(null)
+              }
             }
             if (data.name === 'place_order' && !data.is_error) {
               setPreview(null)
+              setCartError('')
               setRightTab('orders')
               api.listOrders().then(setOrders).catch(() => {})
             }
           } else if (eventType === 'cart') {
             setCart(data.cart)
-            if (!data.cart?.active_confirmation_id) {
+            if (!data.cart?.active_confirmation_id || data.cart?.order_blocked) {
               setPreview(null)
+            } else {
+              setPreview((prev) => {
+                if (prev && prev.confirmation_id === data.cart.active_confirmation_id) {
+                  setCartError('')
+                  return prev
+                }
+                return prev
+              })
             }
           } else if (eventType === 'error') {
             setChatError(data.message)
@@ -251,6 +267,11 @@ export default function App() {
       const [c, o] = await Promise.all([api.getCart(resolvedConvId), api.listOrders()])
       setCart(c)
       setOrders(o)
+      if (!c?.active_confirmation_id || c?.order_blocked) {
+        setPreview(null)
+      } else {
+        setPreview((prev) => (prev && prev.confirmation_id !== c.active_confirmation_id ? null : prev))
+      }
     } catch (err) {
       setChatError(err.message)
       setMessages((prev) => prev.filter((m) => !(m.id === tempAssistantId && !m.content && !(m.tool_calls || []).length)))
@@ -338,6 +359,16 @@ export default function App() {
       ])
     } catch (err) {
       setCartError(err.message)
+      // Clear stale confirmation state and resync cart on invalid/stale/mismatched errors.
+      if (
+        err.code &&
+        /INVALIDATED|EXPIRED|STALE_CONFIRMATION|MISMATCH|BUDGET_APPROVAL|DIET_VIOLATION|ALLERGEN_/.test(
+          err.code
+        )
+      ) {
+        setPreview(null)
+        api.getCart(activeConversationId).then(setCart).catch(() => {})
+      }
     } finally {
       setCartLoading(false)
     }

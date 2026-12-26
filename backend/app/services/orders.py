@@ -166,6 +166,31 @@ def preview_order(
             tax=tax,
             context_label="order preview",
         )
+    if constraints.pending_dish_phrase:
+        matching_items = [
+            ci for ci in items if dish_matches_intent(ci.dish.name, constraints.pending_dish_phrase)
+        ]
+        if not matching_items:
+            invalidate_cart_confirmations(db, cart.id)
+            db.commit()
+            current_summary = ", ".join(f"{ci.quantity}x {ci.dish.name}" for ci in items)
+            raise OrderError(
+                "ORDER_INTENT_MISMATCH",
+                f"Cannot preview order: cart contains ({current_summary}) which does not match your "
+                f"latest requested item '{constraints.pending_dish_phrase}'. "
+                "Update the cart with the exact requested item or ask permission before substituting.",
+            )
+        if constraints.pending_quantity is not None:
+            matched_qty = sum(ci.quantity for ci in matching_items)
+            if matched_qty != constraints.pending_quantity:
+                invalidate_cart_confirmations(db, cart.id)
+                db.commit()
+                raise OrderError(
+                    "ORDER_INTENT_MISMATCH",
+                    f"Cannot preview order: cart has {matched_qty}x '{constraints.pending_dish_phrase}', "
+                    f"not your requested {constraints.pending_quantity}x. "
+                    "Ask for explicit approval before changing the requested quantity.",
+                )
 
     cart_hash = compute_cart_hash(items)
     high_value = requires_high_value_confirmation(total)

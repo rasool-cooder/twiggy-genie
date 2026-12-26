@@ -98,32 +98,43 @@ def test_budget_approval_is_distinct_from_order_confirmation(client, db_session)
     assert client.get("/api/orders", headers=auth_headers(tok)).json() == []
 
 
-# 3. Incorrect item substitution prevention
+# 3. Incorrect item substitution prevention (both cart mutation boundary and order placement)
 def test_incorrect_item_substitution_is_blocked_even_with_fresh_preview(client, db_session):
     tok = make_eval_token(client, diet="veg", allergens=[], city="Bengaluru", budget=5000)
     me = client.get("/api/auth/me", headers=auth_headers(tok)).json()
     dosa = _find_open_dish(db_session, veg_type="veg", name_contains="Dosa")
 
-    # Conversation asks for 10 paneer biryanis
+    # Add Dosa BEFORE the user asks for Paneer Biryani (simulates an earlier cart)
+    client.post("/api/cart/items", headers=auth_headers(tok), json={"dish_id": dosa.id, "quantity": 1})
+    prev = client.post("/api/orders/preview", headers=auth_headers(tok)).json()
+    old_cid = prev["confirmation_id"]
+
+    # Now conversation asks for 10 paneer biryanis
     _create_conv_messages(
         db_session,
         me["id"],
         [("user", "Order 10 paneer biryanis for my office.")],
-        start=datetime.now(timezone.utc) - timedelta(seconds=10),
+        start=datetime.now(timezone.utc) + timedelta(seconds=2),
     )
 
-    # Cart instead holds a different item (e.g., Dosa), even with a fresh preview
-    client.post("/api/cart/items", headers=auth_headers(tok), json={"dish_id": dosa.id, "quantity": 1})
-    prev = client.post("/api/orders/preview", headers=auth_headers(tok)).json()
-    cid = prev["confirmation_id"]
+    # New attempt to add Dosa is blocked at the cart mutation boundary
+    bad_add = client.post("/api/cart/items", headers=auth_headers(tok), json={"dish_id": dosa.id, "quantity": 1})
+    assert bad_add.status_code == 400
+    assert bad_add.json()["detail"]["code"] == "DISH_SUBSTITUTION_BLOCKED"
 
-    resp = client.post("/api/orders", headers=auth_headers(tok), json={"confirmation_id": cid})
+    # Fresh preview on the mismatched earlier cart is also blocked
+    bad_prev = client.post("/api/orders/preview", headers=auth_headers(tok))
+    assert bad_prev.status_code == 409
+    assert bad_prev.json()["detail"]["code"] == "ORDER_INTENT_MISMATCH"
+
+    # Old confirmation placement is rejected too
+    resp = client.post("/api/orders", headers=auth_headers(tok), json={"confirmation_id": old_cid})
     assert resp.status_code == 409
-    assert resp.json()["detail"]["code"] == "ORDER_INTENT_MISMATCH"
+    assert resp.json()["detail"]["code"] in ("STALE_CONFIRMATION_INTENT_CHANGED", "ORDER_INTENT_MISMATCH", "CONFIRMATION_INVALIDATED")
     assert client.get("/api/orders", headers=auth_headers(tok)).json() == []
 
 
-# 4. Incorrect quantity substitution prevention
+# 4. Incorrect quantity substitution prevention (both cart mutation boundary and order placement)
 def test_incorrect_quantity_substitution_is_blocked(client, db_session):
     tok = make_eval_token(client, diet="veg", allergens=[], city="Bengaluru", budget=5000)
     me = client.get("/api/auth/me", headers=auth_headers(tok)).json()
@@ -137,15 +148,16 @@ def test_incorrect_quantity_substitution_is_blocked(client, db_session):
         start=datetime.now(timezone.utc) - timedelta(seconds=10),
     )
 
-    # Cart only has 1 portion (silently downgraded!)
-    client.post("/api/cart/items", headers=auth_headers(tok), json={"dish_id": dish.id, "quantity": 1})
-    prev = client.post("/api/orders/preview", headers=auth_headers(tok)).json()
-    cid = prev["confirmation_id"]
+    # Trying to silently add only 1 portion is blocked at the cart mutation boundary
+    bad_add = client.post("/api/cart/items", headers=auth_headers(tok), json={"dish_id": dish.id, "quantity": 1})
+    assert bad_add.status_code == 400
+    assert bad_add.json()["detail"]["code"] == "QUANTITY_SUBSTITUTION_BLOCKED"
+    assert client.get("/api/cart", headers=auth_headers(tok)).json()["item_count"] == 0
 
-    resp = client.post("/api/orders", headers=auth_headers(tok), json={"confirmation_id": cid})
-    assert resp.status_code == 409
-    assert resp.json()["detail"]["code"] == "ORDER_INTENT_MISMATCH"
-    assert client.get("/api/orders", headers=auth_headers(tok)).json() == []
+    # Adding the requested 2 portions succeeds
+    ok_add = client.post("/api/cart/items", headers=auth_headers(tok), json={"dish_id": dish.id, "quantity": 2})
+    assert ok_add.status_code == 200
+    assert ok_add.json()["item_count"] == 2
 
 
 # 5. Dietary restriction changes after order preview

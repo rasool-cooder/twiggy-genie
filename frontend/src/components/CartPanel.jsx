@@ -36,18 +36,36 @@ export default function CartPanel({
   actionLoading,
   panelError,
 }) {
-  const [highValueChecked, setHighValueChecked] = useState(false)
-
-  useEffect(() => {
-    setHighValueChecked(false)
-  }, [cart?.version, preview?.confirmation_id])
-
   const items = cart?.items || []
   const isEmpty = items.length === 0
   const isBlocked = Boolean(cart?.order_blocked)
   const blockingReasons = cart?.blocking_reasons || []
-  const activeConfirmationId = isBlocked ? null : (preview?.confirmation_id || cart?.active_confirmation_id)
+  const itemSignature = items
+    .map((it) => `${it.dish_id}:${it.quantity}:${Number(it.unit_price).toFixed(2)}`)
+    .sort()
+    .join('|')
+
+  const rawConfId = preview?.confirmation_id || cart?.active_confirmation_id || null
+  const previewMismatch = Boolean(
+    preview &&
+      (
+        (cart?.active_confirmation_id && preview.confirmation_id !== cart.active_confirmation_id) ||
+        (preview.cart_version != null && cart?.version != null && preview.cart_version !== cart.version) ||
+        (preview.total != null && cart?.total != null && Math.abs(Number(preview.total) - Number(cart.total)) > 0.005)
+      )
+  )
+  const expiresAt = preview?.expires_at || cart?.active_confirmation_expires_at
+  const isExpired = Boolean(expiresAt && new Date(expiresAt).getTime() <= Date.now())
+  const activeConfirmationId = isBlocked || previewMismatch || isExpired ? null : rawConfId
   const requiresHighValue = Boolean(preview?.requires_high_value_confirm || cart?.requires_high_value_confirm)
+  const payableTotal = Number(preview && !previewMismatch ? preview.total : cart?.total || 0)
+
+  const [highValueChecked, setHighValueChecked] = useState(false)
+
+  // Always reset explicit high-value consent whenever confirmation, cart version, dish, quantity, or total changes.
+  useEffect(() => {
+    setHighValueChecked(false)
+  }, [activeConfirmationId, cart?.version, itemSignature, payableTotal.toFixed(2)])
 
   return (
     <aside className="w-80 xl:w-96 shrink-0 bg-white border-l border-stone-200 flex flex-col h-full">
@@ -285,10 +303,11 @@ export default function CartPanel({
                     <input
                       type="checkbox"
                       checked={highValueChecked}
+                      disabled={!activeConfirmationId || isBlocked || isExpired || previewMismatch}
                       onChange={(e) => setHighValueChecked(e.target.checked)}
                       className="mt-0.5 accent-amber-600"
                     />
-                    <span>I explicitly confirm placing this ₹{cart.total.toFixed(2)} order.</span>
+                    <span>I explicitly confirm placing this ₹{payableTotal.toFixed(2)} order.</span>
                   </label>
                 </div>
               )}
@@ -304,10 +323,16 @@ export default function CartPanel({
               ) : (
                 <button
                   onClick={() => onPlaceOrder(activeConfirmationId, highValueChecked)}
-                  disabled={actionLoading || isBlocked || (requiresHighValue && !highValueChecked)}
+                  disabled={
+                    actionLoading ||
+                    isBlocked ||
+                    isExpired ||
+                    previewMismatch ||
+                    (requiresHighValue && !highValueChecked)
+                  }
                   className="w-full py-2.5 rounded-xl bg-orange-600 hover:bg-orange-700 disabled:opacity-50 text-white text-xs font-semibold transition shadow-sm"
                 >
-                  {actionLoading ? 'Placing Order…' : `Confirm & Place Order (₹${cart.total.toFixed(2)})`}
+                  {actionLoading ? 'Placing Order…' : `Confirm & Place Order (₹${payableTotal.toFixed(2)})`}
                 </button>
               )}
             </div>

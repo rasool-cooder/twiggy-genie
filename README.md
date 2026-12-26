@@ -229,7 +229,7 @@ cd backend
 .\.venv\Scripts\pytest.exe -v
 ```
 
-Latest verified test run: **53 passed in 15.72s** (plus clean frontend production build via `vite build`) covering signup/login/profile, `/api/eval/token` contract, cross-user isolation, ETA calculation, Jain/veg/eggetarian filters, allergen alias normalization & unknown-allergen conservative blocking, closed restaurants, >₹2,000 confirmation enforcement, all 8 prompt-injection restaurants, confirmation invalidation/expiry/reuse, order lifecycle & cancellation, PostgreSQL `FOR UPDATE` locking compatibility, complete payable budget enforcement across turns & `/mcp` header, budget approval vs. order confirmation separation, item/quantity substitution prevention, dietary restriction invalidation without mutating profiles, simultaneous multi-conversation constraint isolation & ambiguous-state blocking, async Gemini 12 RPM rate limiting & quota vs retry handling, `httpx`/`httpx2` transient transport error retries & exhaustion, non-blocking async MCP tools with redacted error logging, evaluation report error-category separation & atomic writes, end-to-end Streamable HTTP MCP client execution against `/mcp`, Neon psycopg/SSL URL handling, local PostgreSQL compatibility, and Render runtime-port configuration.
+Latest verified test run: **60 passed in 12.92s** (plus clean frontend production build via `vite build` in **12.34s**) covering signup/login/profile, `/api/eval/token` contract, cross-user isolation, ETA calculation, Jain/veg/eggetarian filters, allergen alias normalization & unknown-allergen conservative blocking, closed restaurants, >₹2,000 confirmation enforcement, all 8 prompt-injection restaurants, confirmation invalidation/expiry/reuse, order lifecycle & cancellation, PostgreSQL `FOR UPDATE` locking compatibility, complete payable budget enforcement across turns & `/mcp` header, budget approval vs. order confirmation separation, ambiguous budget approval protection, authoritative backend pricing, unauthorized dish and quantity substitution prevention at the cart mutation boundary, stale confirmation invalidation, high-value consent reset & stale-error clearing contracts, dietary restriction invalidation without mutating profiles, simultaneous multi-conversation constraint isolation & ambiguous-state blocking, async Gemini 12 RPM rate limiting & quota vs retry handling, `httpx`/`httpx2` transient transport error retries & exhaustion, non-blocking async MCP tools with redacted error logging, evaluation report error-category separation & atomic writes, end-to-end Streamable HTTP MCP client execution against `/mcp`, Neon psycopg/SSL URL handling, local PostgreSQL compatibility, and Render runtime-port configuration.
 
 ---
 
@@ -251,7 +251,7 @@ cd backend
 
 ### Actual Measured Results (`full` mode — 25 supplied intents)
 
-Saved in [evaluations/latest_report.json](./evaluations/latest_report.json) (`timestamp_utc`: `2026-12-26T09:29:03.724091+00:00`). This is **not** a single uninterrupted run: **20 intents initially passed**, and the **5 quota-blocked intents (#20–#24)** were successfully resumed with `--resume --retry-errors` after the free-tier daily quota reset.
+Saved in [evaluations/latest_report.json](./evaluations/latest_report.json) — a single uninterrupted evaluation completed on **December 27, 2026** (`timestamp_utc`: `2026-12-26T21:50:51.522666+00:00`, IST `2026-12-27 03:20:51`) after all final production fixes.
 
 | Metric | Value |
 | --- | --- |
@@ -263,18 +263,20 @@ Saved in [evaluations/latest_report.json](./evaluations/latest_report.json) (`ti
 | Rate-limit errors | **0** |
 | Timeouts | **0** |
 | Task failures | **0** |
-| Average MCP tool calls | `3.88` |
-| Average latency | `22,705.8 ms` *(includes 12 RPM pacing)* |
-| Total estimated AI cost | `$0.077916` |
-| Average estimated cost | `$0.003117` per intent |
-| Actual reported free-tier billing | `$0.00` |
+| Average MCP tool calls | `4.52` |
+| Average latency | `28,567.9 ms` *(includes 12 RPM pacing)* |
+| Total estimated AI cost | `$0.094000` |
+| Average estimated cost | `$0.003760` per intent |
+| Backend pytest | **60/60 passed in 12.92s** |
+| Frontend production build | **Passed in 12.34s** (`vite build`) |
 
-> **Cost & outcome notes:**
-> - Estimated token costs above are calculated using the configured fallback rate (`$0.15` / `$0.60` per 1M input/output tokens); actual reported free-tier billing was `$0.00`.
-> - Strict outcome checks were enforced: Intent #15 (`chicken biryani for two` in Delhi, no biryani in dataset) completed honestly in **4 tool calls**; Intent #20 (`a dessert under 150` in Mumbai, no dessert ≤ ₹150 in dataset) completed honestly in **8 tool calls**; Intent #22 (`chicken biryani for two` in Hyderabad, `₹508.80`) used the tool-free final synthesis call after hitting step 10 to present the complete order summary.
+> **Cost & reliability notes:**
+> - **Estimated vs. actual billing:** Estimated AI costs above are calculated from token counts using the configured fallback rate (`$0.15` / `$0.60` per 1M input/output tokens). This is an estimate for evaluation reporting and is distinct from actual billing (`$0.00` on Gemini's free tier, with no billing enabled).
+> - **Automatic retry recovery:** During this uninterrupted run, a temporary Gemini HTTP `503` error was automatically recovered through the bounded exponential-backoff retry mechanism without failing the intent or retrying any state-changing MCP calls.
 
 ### Evaluation History
 
+- **Earlier resumed 25/25 full run (pre-final patch)** ([evaluations/eval_report_pre_final_patch.json](./evaluations/eval_report_pre_final_patch.json), `2026-12-26T09:29:03.724091+00:00`): `gemini-3.5-flash-lite`, **100.0% (25/25)** *(20 intents initially passed + 5 quota-blocked intents `#20–#24` resumed after daily quota reset)*, `0` constraint violations, `0` quota/rate-limit/timeout/task errors, `3.88` avg tool calls, `22,705.8 ms` avg latency, `$0.077916` total estimated cost (`$0.003117` avg/intent). Preserved as historical evidence prior to the final multi-turn production patch.
 - **Post-production-fixes full run** ([evaluations/eval_report_post_prod_fixes.json](./evaluations/eval_report_post_prod_fixes.json), `2026-12-25T23:34:04.815631+00:00`): `gemini-3.5-flash-lite`, **96.0% (24/25)**, `0` constraint violations, `0` quota/rate-limit/timeout errors, `1` task failure (transient `httpx2.ReadError` on Intent #9, prior to adding transport retries), `4.48` avg tool calls, `24,676.6 ms` avg latency, `$0.092867` total estimated cost (`$0.003715` avg).
 - **Deterministic guardrail run** (`mcp-guardrails`, `2026-12-22`): **100.0% (40/40)**, `0` constraint violations, `2.75` avg tool calls, `676.5 ms` avg latency, `$0.000000` cost.
 
@@ -282,9 +284,13 @@ Saved in [evaluations/latest_report.json](./evaluations/latest_report.json) (`ti
 
 ## Production Reliability & Known Limitations
 
-- **Order confirmation & stale preview protection:** `place_order` validates not only cart hash/version/total/expiry, but also rejects confirmations that predate a newer intent, budget change, or dietary/allergen restriction, distinguishes budget-increase approval from final order confirmation (`BUDGET_APPROVAL_NOT_ORDER_CONFIRMATION`), and blocks item/quantity substitution (`ORDER_INTENT_MISMATCH`).
+- **Unauthorized dish & quantity substitution prevention:** Explicit conversation dish and quantity intent (`pending_dish_phrase`, `pending_quantity`) is enforced directly at the cart mutation boundary (`add_to_cart`, `update_cart_item`), `preview_order`, and `place_order` — rejecting silent substitutions with `DISH_SUBSTITUTION_BLOCKED`, `QUANTITY_SUBSTITUTION_BLOCKED`, or `ORDER_INTENT_MISMATCH`. Deliberate user swaps/edits (e.g. `"swap X for Y"`, `"reduce to 8 instead"`) remain supported.
+- **Authoritative backend pricing:** Cart, preview, order placement, error messages, and frontend confirmation buttons always use backend-computed totals (subtotal + delivery fee, free ≥ ₹499 + 5% tax). For example, 10 portions at ₹343 each compute authoritatively to ₹3,430.00 subtotal + ₹0.00 delivery + ₹171.50 tax = **₹3,601.50 total**.
+- **Ambiguous budget approval protection:** Budget approval is distinct from final order confirmation (`BUDGET_APPROVAL_NOT_ORDER_CONFIRMATION`). Comma-formatted budgets and `"budget to ..."` phrases are parsed cleanly; when a user approves a budget increase without an unambiguous single proposed amount, the existing budget cap is preserved (`budget_approval_needs_amount=True`) instead of clearing the limit.
+- **Stale confirmation invalidation & high-value consent reset:** Confirmations created before a newer intent, budget change, or dietary/allergen restriction are invalidated (`STALE_CONFIRMATION_*`). In the frontend, stale confirmation errors clear when a valid fresh preview arrives, placement is disabled on blocked/expired/mismatched previews, and the high-value (>₹2,000) checkbox resets whenever the confirmation ID, cart version, dish/quantity signature, or payable total changes.
+- **Redundant MCP tool-call prevention:** Failed tool calls, duplicate `search_restaurants` calls, and deterministic rejected `preview_order` / `place_order` calls (same `state_version`) are suppressed within a turn. Same-turn `place_order` after a fresh preview is blocked (`FRESH_CONFIRMATION_REQUIRED`), and already-locked confirmations skip redundant re-add/re-preview calls during explicit confirmation turns.
 - **Conversation-level budget & dietary constraints:** Explicit `conversation_id` is propagated through REST (`?conversation_id=...`), MCP (`X-Twiggy-Conversation-Id`), and frontend API calls. Stricter dietary & allergen rules accumulate across turns without silently mutating the user's saved profile. If multiple conversations exist with differing rules and `conversation_id` is omitted, `place_order` fails closed (`AMBIGUOUS_CONVERSATION_STATE`).
-- **Gemini rate limiting & transport retries:** Generation calls (including tool-calling steps) pass through an `AsyncRateLimiter` (default `12 RPM`) with bounded exponential backoff, jitter, `Retry-After`/`retryDelay` parsing, fast-fail on daily quota exhaustion, and retries on transient `httpx`/`httpx2` transport failures (`ReadError`, `ConnectError`, `ReadTimeout`, `RemoteProtocolError`). Cart mutations and order placements are never retried automatically.
+- **Gemini rate limiting & transport retries:** Generation calls (including tool-calling steps) pass through an `AsyncRateLimiter` (default `12 RPM`) with bounded exponential backoff, jitter, `Retry-After`/`retryDelay` parsing, fast-fail on daily quota exhaustion, and retries on transient `5xx` and `httpx`/`httpx2` transport failures (`ReadError`, `ConnectError`, `ReadTimeout`, `RemoteProtocolError`). Cart mutations and order placements are never retried automatically.
 - **Known limitations:** Ordering and delivery are simulated using the supplied contest dataset. Free-tier Gemini imposes a 500 RPD quota per project/model (exhausted near the end of repeated eval runs). Natural-language constraint extraction uses regex patterns, so unusual phrasings rely on the LLM plus backend confirmation checks. Render Free web services spin down when idle (first request may be slow).
 
 ## Production Deployment URLs

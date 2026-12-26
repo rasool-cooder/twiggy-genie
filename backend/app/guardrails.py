@@ -63,7 +63,22 @@ _BUDGET_QUESTION_PATTERNS: list[re.Pattern[str]] = [
 ]
 
 _PROPOSED_BUDGET_AMOUNT = re.compile(
-    r"(?:increase|raise|update|bump|set).{0,30}budget.{0,25}(?:to|up\s+to)\s*(?:₹|rs\.?|inr)\s*([\d,]+(?:\.\d{1,2})?)",
+    r"(?:increase|raise|update|bump|set|approve).{0,35}budget.{0,25}(?:to|up\s+to|of)\s*(?:₹|rs\.?|inr)\s*([\d,]+(?:\.\d{1,2})?)",
+    re.IGNORECASE,
+)
+
+_SWAP_DISH_PATTERN = re.compile(
+    r"\b(?:swap|replace|change|switch)\s+(?:the\s+|my\s+)?[a-z\s]{2,40}?\s+(?:for|with|to)\s+(?:a\s+|an\s+|the\s+)?([a-z][a-z\s]{2,40}?)(?=[,.;!?\n]|\s+(?:instead|please|under|below|within|without|no)\b|$)",
+    re.IGNORECASE,
+)
+
+_INSTEAD_DISH_PATTERN = re.compile(
+    r"\b(?:get|order|add|give\s+me|want|use|switch\s+to|try)\s+(?:a\s+|an\s+|the\s+)?([a-z][a-z\s]{2,40}?)\s+instead\b",
+    re.IGNORECASE,
+)
+
+_REDUCE_QTY_PATTERN = re.compile(
+    r"\b(?:reduce|change|lower|update|set|adjust|drop|ok(?:ay)?(?:\s*,)?\s+(?:make\s+it|do|just|only)|just|only|add|order)\s+(?:the\s+|my\s+)?(?:quantity|qty|it|to|for)?\s*(?:to\s+)?(\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\b(?:\s+(?:instead|is\s+fine|portions?|plates?))?",
     re.IGNORECASE,
 )
 
@@ -282,11 +297,11 @@ def check_restaurant_open(restaurant_name: str, is_open: bool) -> None:
 
 BUDGET_PATTERNS: list[re.Pattern[str]] = [
     re.compile(
-        r"\b(?:under|below|within|upto|up\s+to|at\s+most|not\s+more\s+than|no\s+more\s+than|less\s+than|max(?:imum)?(?:\s+budget|\s+total|\s+price)?|budget(?:\s+of|\s+is|\s+cap)?)\s*(?:rs\.?|inr|₹)?\s*(\d{2,6}(?:\.\d{1,2})?)\b",
+        r"\b(?:under|below|within|upto|up\s+to|at\s+most|not\s+more\s+than|no\s+more\s+than|less\s+than|max(?:imum)?(?:\s+budget|\s+total|\s+price)?|budget(?:\s+of|\s+is|\s+cap|\s+to)?)\s*(?:rs\.?|inr|₹)?\s*([\d,]{2,8}(?:\.\d{1,2})?)\b",
         re.IGNORECASE,
     ),
     re.compile(
-        r"(?:₹|rs\.?|inr)\s*(\d{2,6}(?:\.\d{1,2})?)\s*(?:or\s+less|max(?:imum)?|budget|cap)\b",
+        r"(?:₹|rs\.?|inr)\s*([\d,]{2,8}(?:\.\d{1,2})?)\s*(?:or\s+less|max(?:imum)?|budget|cap)\b",
         re.IGNORECASE,
     ),
 ]
@@ -307,7 +322,7 @@ def extract_explicit_budget_inr(text: str | None) -> float | None:
     for pattern in BUDGET_PATTERNS:
         for m in pattern.finditer(text):
             try:
-                val = float(m.group(1))
+                val = float(m.group(1).replace(",", ""))
             except (TypeError, ValueError):
                 continue
             if val >= 20:
@@ -466,6 +481,19 @@ def extract_explicit_order_intent(text: str | None) -> tuple[int | None, str | N
     if not text:
         return None, None
 
+    # Explicit swaps/replacements (e.g. "swap Paneer Biryani for Veg Dum Biryani")
+    m_swap = _SWAP_DISH_PATTERN.search(text)
+    if m_swap:
+        dish = _clean_dish_phrase(m_swap.group(1))
+        if dish is not None:
+            return None, dish
+
+    m_instead = _INSTEAD_DISH_PATTERN.search(text)
+    if m_instead:
+        dish = _clean_dish_phrase(m_instead.group(1))
+        if dish is not None:
+            return None, dish
+
     m = _QTY_DISH_PATTERN.search(text)
     if m:
         qty = _parse_quantity_token(m.group(1))
@@ -488,24 +516,36 @@ def extract_explicit_order_intent(text: str | None) -> tuple[int | None, str | N
         if qty is not None:
             return qty, None
 
+    m_red = _REDUCE_QTY_PATTERN.search(text)
+    if m_red and any(w in text.lower() for w in ("reduce", "lower", "instead", "is fine", "only ", "just ", "portions", "plates", "change", "update", "adjust")):
+        qty = _parse_quantity_token(m_red.group(1))
+        if qty is not None:
+            return qty, None
+
     return None, None
 
 
 def assistant_asked_budget_approval(text: str | None) -> tuple[bool, float | None]:
-    """Detect whether an assistant message asked to approve a budget increase."""
+    """Detect whether an assistant message asked to approve a budget increase.
+
+    Only returns a proposed budget when a single unambiguous numeric amount is proposed.
+    """
     if not text:
         return False, None
     asked = any(p.search(text) for p in _BUDGET_QUESTION_PATTERNS) and "?" in text
     if not asked:
         return False, None
-    m = _PROPOSED_BUDGET_AMOUNT.search(text)
-    proposed: float | None = None
-    if m:
+    amounts: list[float] = []
+    for m in _PROPOSED_BUDGET_AMOUNT.finditer(text):
         try:
-            proposed = round(float(m.group(1).replace(",", "")), 2)
+            val = round(float(m.group(1).replace(",", "")), 2)
         except ValueError:
-            proposed = None
-    return True, proposed
+            continue
+        if val not in amounts:
+            amounts.append(val)
+    if len(amounts) == 1:
+        return True, amounts[0]
+    return True, None
 
 
 def is_affirmative_message(text: str | None) -> bool:
@@ -542,6 +582,7 @@ class ConversationConstraintState:
     budget_conflict_pending: bool = False
     proposed_budget_inr: float | None = None
     budget_approved_only: bool = False
+    budget_approval_needs_amount: bool = False
     pending_quantity: int | None = None
     pending_dish_phrase: str | None = None
     latest_intent_at: datetime | None = None
@@ -565,6 +606,7 @@ def resolve_conversation_state(
     budget_conflict_pending = False
     proposed_budget: float | None = None
     budget_approved_only = False
+    budget_approval_needs_amount = False
     pending_qty: int | None = None
     pending_dish: str | None = None
     latest_intent_at: datetime | None = None
@@ -618,10 +660,13 @@ def resolve_conversation_state(
             explicit_budget = extract_explicit_budget_inr(content)
             if explicit_budget is not None:
                 active_budget = explicit_budget
+                budget_approval_needs_amount = False
             elif prev_assistant_proposed_budget is not None:
                 active_budget = prev_assistant_proposed_budget
+                budget_approval_needs_amount = False
             else:
-                active_budget = None
+                # Never silently remove the budget limit when no unambiguous amount was proposed!
+                budget_approval_needs_amount = True
             budget_approved_only = True
             budget_conflict_pending = False
             awaiting_fresh_preview = True
@@ -640,11 +685,14 @@ def resolve_conversation_state(
             active_budget = explicit_budget
             budget_conflict_pending = False
             budget_approved_only = False
+            budget_approval_needs_amount = False
         elif active_budget is not None and is_budget_override_requested(content):
+            # Only clear an existing budget when the user explicitly requests removing/ignoring it.
             active_budget = None
             latest_budget_change_at = created_at
             budget_conflict_pending = False
             budget_approved_only = True
+            budget_approval_needs_amount = False
             awaiting_fresh_preview = True
 
         # 4. Track explicit dish/quantity order intent
@@ -661,6 +709,7 @@ def resolve_conversation_state(
         elif prev_assistant_has_preview and is_affirmative_message(content):
             # User explicitly confirmed a previewed order (not a budget question!)
             budget_approved_only = False
+            budget_approval_needs_amount = False
 
         prev_assistant_budget_asked = False
         prev_assistant_proposed_budget = None
@@ -676,6 +725,7 @@ def resolve_conversation_state(
         budget_conflict_pending=budget_conflict_pending,
         proposed_budget_inr=proposed_budget,
         budget_approved_only=budget_approved_only,
+        budget_approval_needs_amount=budget_approval_needs_amount,
         pending_quantity=pending_qty,
         pending_dish_phrase=pending_dish,
         latest_intent_at=latest_intent_at,

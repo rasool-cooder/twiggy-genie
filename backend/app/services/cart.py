@@ -14,6 +14,7 @@ from app.guardrails import (
     check_budget_guardrail,
     check_diet_guardrail,
     check_restaurant_open,
+    dish_matches_intent,
     is_dish_allowed_for_diet,
     is_dish_safe_for_allergens,
     normalize_allergens,
@@ -333,7 +334,12 @@ def serialize_cart(
             and conf_created is not None
             and conf_created < constraints.latest_restriction_at
         )
-        if blocking_reasons or stale_by_intent or stale_by_restriction:
+        stale_by_budget = (
+            constraints.latest_budget_change_at is not None
+            and conf_created is not None
+            and conf_created < constraints.latest_budget_change_at
+        )
+        if blocking_reasons or stale_by_intent or stale_by_restriction or stale_by_budget:
             invalidate_cart_confirmations(db, cart.id)
             db.commit()
         elif exp is not None and exp > now:
@@ -399,6 +405,15 @@ def add_to_cart(
     check_diet_guardrail(dish.name, dish.veg_type, dish.jain_friendly, user_diet)
     check_allergen_guardrail(dish.name, dish.allergens, user_allergens)
 
+    # Enforce explicit pending dish & quantity intent at the cart mutation boundary.
+    if constraints.pending_dish_phrase and not dish_matches_intent(dish.name, constraints.pending_dish_phrase):
+        raise GuardrailViolation(
+            "DISH_SUBSTITUTION_BLOCKED",
+            f"Cannot add '{dish.name}' because you explicitly requested '{constraints.pending_dish_phrase}'. "
+            "Never silently substitute a different dish. You may suggest alternatives, but ask for explicit "
+            "approval before changing the requested dish.",
+        )
+
     cart = get_or_create_cart(db, user)
     if cart.items and cart.restaurant_id and cart.restaurant_id != restaurant.id:
         existing_rest = db.get(Restaurant, cart.restaurant_id)
@@ -416,8 +431,29 @@ def add_to_cart(
     )
     new_qty = quantity if existing_item is None else min(50, existing_item.quantity + quantity)
 
+    # Enforce explicit pending quantity at the cart mutation boundary (no silent 10 -> 8 downgrade).
+    if constraints.pending_quantity is not None and new_qty != constraints.pending_quantity:
+        if constraints.pending_dish_phrase or len(cart.items) == 0 or (
+            existing_item is not None and len(cart.items) == 1
+        ):
+            req_fee, req_tax, req_total = compute_totals(round(float(dish.price) * constraints.pending_quantity, 2))
+            req_sub = round(float(dish.price) * constraints.pending_quantity, 2)
+            raise GuardrailViolation(
+                "QUANTITY_SUBSTITUTION_BLOCKED",
+                f"Cannot set cart quantity to {new_qty}x '{dish.name}' because you explicitly requested "
+                f"{constraints.pending_quantity}x. Complete payable total for {constraints.pending_quantity}x "
+                f"'{dish.name}' (₹{float(dish.price):.2f} each) is ₹{req_total:.2f} "
+                f"(subtotal ₹{req_sub:.2f} + delivery ₹{req_fee:.2f} + tax ₹{req_tax:.2f}). "
+                "Ask for explicit user approval before changing the requested quantity.",
+            )
+
     # Calculate complete payable total (existing items + new qty + delivery + tax) BEFORE mutating cart.
-    if max_total_inr is not None:
+    effective_budget = (
+        min(float(max_total_inr), float(constraints.active_budget_inr))
+        if max_total_inr is not None and constraints.active_budget_inr is not None
+        else (max_total_inr if max_total_inr is not None else constraints.active_budget_inr)
+    )
+    if effective_budget is not None:
         projected_subtotal = 0.0
         for ci in cart.items:
             if ci.dish_id == dish.id:
@@ -427,7 +463,7 @@ def add_to_cart(
         proj_fee, proj_tax, proj_total = compute_totals(projected_subtotal)
         check_budget_guardrail(
             proj_total,
-            max_total_inr,
+            effective_budget,
             subtotal=projected_subtotal,
             delivery_fee=proj_fee,
             tax=proj_tax,
@@ -482,7 +518,24 @@ def update_cart_item(
         check_diet_guardrail(dish.name, dish.veg_type, dish.jain_friendly, constraints.effective_diet)
         check_allergen_guardrail(dish.name, dish.allergens, constraints.effective_allergens)
 
-        if max_total_inr is not None:
+        if constraints.pending_quantity is not None and quantity != constraints.pending_quantity:
+            if constraints.pending_dish_phrase and dish_matches_intent(dish.name, constraints.pending_dish_phrase):
+                req_sub = round(float(dish.price) * constraints.pending_quantity, 2)
+                req_fee, req_tax, req_total = compute_totals(req_sub)
+                raise GuardrailViolation(
+                    "QUANTITY_SUBSTITUTION_BLOCKED",
+                    f"Cannot change '{dish.name}' quantity to {quantity} because you explicitly requested "
+                    f"{constraints.pending_quantity}x. Complete payable total for {constraints.pending_quantity}x "
+                    f"is ₹{req_total:.2f} (subtotal ₹{req_sub:.2f} + delivery ₹{req_fee:.2f} + tax ₹{req_tax:.2f}). "
+                    "Ask for explicit user approval before changing the requested quantity.",
+                )
+
+        effective_budget = (
+            min(float(max_total_inr), float(constraints.active_budget_inr))
+            if max_total_inr is not None and constraints.active_budget_inr is not None
+            else (max_total_inr if max_total_inr is not None else constraints.active_budget_inr)
+        )
+        if effective_budget is not None:
             projected_subtotal = 0.0
             for ci in cart.items:
                 if ci.dish_id == dish.id:
@@ -492,7 +545,7 @@ def update_cart_item(
             proj_fee, proj_tax, proj_total = compute_totals(projected_subtotal)
             check_budget_guardrail(
                 proj_total,
-                max_total_inr,
+                effective_budget,
                 subtotal=projected_subtotal,
                 delivery_fee=proj_fee,
                 tax=proj_tax,

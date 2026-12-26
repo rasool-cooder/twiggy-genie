@@ -426,6 +426,7 @@ def _build_system_prompt(
     past_order_summary: str,
     constraints: ConversationConstraintState,
     cart_conflicts: list[str] | None = None,
+    cart_snapshot: dict[str, Any] | None = None,
 ) -> str:
     allergens = ", ".join(constraints.effective_allergens) if constraints.effective_allergens else "none"
     default_budget = (
@@ -458,17 +459,37 @@ def _build_system_prompt(
             "If the requested item/quantity exceeds the budget or is unavailable, explain the conflict and ask permission."
         )
     if constraints.budget_approved_only:
-        extra_rules.append(
-            "- BUDGET APPROVAL ONLY (NOT ORDER CONFIRMATION): The user just approved a budget change. "
-            "Do NOT call place_order in this turn. Update the cart with the exact requested dish & quantity, "
-            "call preview_order to compute the exact final bill (subtotal + delivery + tax), display it, "
-            "and ask for explicit final order confirmation."
-        )
+        if constraints.budget_approval_needs_amount:
+            extra_rules.append(
+                "- BUDGET APPROVAL MISSING AMOUNT: The user said yes without an unambiguous budget amount. "
+                "Do NOT assume unlimited budget and do NOT call place_order. Compute/quote the exact required "
+                "complete payable total (subtotal + delivery + 5% tax) from tool results and ask the user to approve that exact budget."
+            )
+        else:
+            extra_rules.append(
+                "- BUDGET APPROVAL ONLY (NOT ORDER CONFIRMATION): The user just approved a budget change. "
+                "Do NOT call place_order in this turn. Update the cart with the exact requested dish & quantity, "
+                "call preview_order to compute the exact final bill (subtotal + delivery + tax), display it, "
+                "and ask for explicit final order confirmation."
+            )
     if cart_conflicts:
         extra_rules.append(
             "- STALE/INCOMPATIBLE CART DETECTED (order placement is BLOCKED in backend until resolved): "
             + " | ".join(cart_conflicts)
             + " Ask the user for explicit permission before removing or replacing existing cart items."
+        )
+    if cart_snapshot and cart_snapshot.get("active_confirmation_id") and not cart_conflicts:
+        items_desc = ", ".join(
+            f"{it['quantity']}x {it['dish_name']} (₹{it['line_total']:.2f})"
+            for it in (cart_snapshot.get("items") or [])
+        )
+        hv_note = " [HIGH-VALUE >₹2,000: requires high_value_confirmed=true]" if cart_snapshot.get("requires_high_value_confirm") else ""
+        extra_rules.append(
+            f"- ACTIVE LOCKED PREVIEW READY: confirmation_id='{cart_snapshot['active_confirmation_id']}', "
+            f"restaurant='{cart_snapshot.get('restaurant_name')}', items=[{items_desc}], "
+            f"subtotal=₹{cart_snapshot.get('subtotal', 0):.2f}, delivery=₹{cart_snapshot.get('delivery_fee', 0):.2f}, "
+            f"tax=₹{cart_snapshot.get('tax', 0):.2f}, total=₹{cart_snapshot.get('total', 0):.2f}{hv_note}. "
+            "If the user explicitly confirms placing this exact previewed order, call `place_order` directly with this confirmation_id — do NOT call `add_to_cart` or `preview_order` again."
         )
     extra_block = ("\n" + "\n".join(extra_rules)) if extra_rules else ""
 
@@ -706,6 +727,7 @@ async def run_genie_turn(
         ctx["past_ctx"],
         constraints,
         cart_conflicts=ctx["cart_conflicts"],
+        cart_snapshot=ctx["cart_snapshot"],
     )
     if _extract_user_confirmation_intent(message) and not constraints.budget_approved_only:
         system_instruction += "\n\nNote: The user message appears to confirm a pending action. Only call place_order if a valid preview_order confirmation_id already exists for the exact requested cart & payable total; check view_cart first if unsure."
@@ -759,8 +781,34 @@ async def run_genie_turn(
                     )
 
                     failed_tool_calls: dict[str, dict[str, Any]] = {}
+                    deterministic_blocks: dict[tuple[str, int], dict[str, Any]] = {}
                     seen_search_calls: dict[str, dict[str, Any]] = {}
                     budget_rejected_dishes: dict[str, int] = {}
+                    state_version = 0
+                    preview_created_this_turn = False
+                    consecutive_blocked_steps = 0
+                    active_locked_conf_id = (
+                        ctx["cart_snapshot"].get("active_confirmation_id")
+                        if not ctx["cart_conflicts"] and not constraints.budget_approved_only
+                        else None
+                    )
+                    is_explicit_confirm_turn = (
+                        _extract_user_confirmation_intent(message)
+                        and bool(active_locked_conf_id)
+                    )
+
+                    deterministic_error_codes = (
+                        "BUDGET_EXCEEDED",
+                        "QUANTITY_SUBSTITUTION_BLOCKED",
+                        "DISH_SUBSTITUTION_BLOCKED",
+                        "BUDGET_APPROVAL_NOT_ORDER_CONFIRMATION",
+                        "ORDER_INTENT_MISMATCH",
+                        "STALE_CONFIRMATION_INTENT_CHANGED",
+                        "STALE_CONFIRMATION_BUDGET_CHANGED",
+                        "STALE_CONFIRMATION_RESTRICTIONS_CHANGED",
+                        "HIGH_VALUE_CONFIRMATION_REQUIRED",
+                        "AMBIGUOUS_CONVERSATION_STATE",
+                    )
 
                     for _step in range(MAX_AGENT_TOOL_STEPS):
                         response = await _generate_content_with_retry(
@@ -803,6 +851,7 @@ async def run_genie_turn(
                             break
 
                         response_parts: list[types.Part] = []
+                        step_all_blocked = True
                         for fc in function_calls:
                             name = fc.name
                             args = dict(fc.args) if fc.args else {}
@@ -830,19 +879,81 @@ async def run_genie_turn(
                                 and prior_rej_qty is not None
                                 and 0 < req_qty < prior_rej_qty
                             )
+                            same_turn_place_blocked = (
+                                name == "place_order" and preview_created_this_turn
+                            )
+                            det_block_key = (name, state_version)
 
-                            if call_key in failed_tool_calls:
+                            # Avoid invalidating an already-locked preview during an explicit confirm turn.
+                            existing_items = ctx["cart_snapshot"].get("items") or []
+                            same_locked_item = (
+                                is_explicit_confirm_turn
+                                and name == "add_to_cart"
+                                and req_action in ("add", "set_quantity")
+                                and len(existing_items) == 1
+                                and str(existing_items[0].get("dish_id", "")).upper() == req_dish_id
+                                and int(existing_items[0].get("quantity", 0)) == req_qty
+                            )
+                            same_locked_preview = (
+                                is_explicit_confirm_turn
+                                and name == "preview_order"
+                            )
+
+                            if same_turn_place_blocked:
+                                payload = {
+                                    "error": (
+                                        "FRESH_CONFIRMATION_REQUIRED: You just created a new preview in this turn. "
+                                        "Present the exact final cart, subtotal, delivery fee, tax, total, and confirmation ID "
+                                        "to the user and ask for explicit confirmation in a follow-up message."
+                                    )
+                                }
+                                is_error = True
+                                dur_ms = 0.0
+                            elif same_locked_item or same_locked_preview:
+                                payload = {
+                                    "confirmation_id": active_locked_conf_id,
+                                    "status": "already_locked",
+                                    "cart": ctx["cart_snapshot"],
+                                    "note": (
+                                        f"This exact order is already previewed and locked with confirmation_id='{active_locked_conf_id}'. "
+                                        "Call place_order directly with that confirmation_id instead of re-adding or re-previewing."
+                                    ),
+                                }
+                                is_error = False
+                                dur_ms = 0.0
+                                logger.info(
+                                    "Skipped redundant '%s' on already-locked confirmation '%s' (conversation_id=%s)",
+                                    name,
+                                    active_locked_conf_id,
+                                    conv_id,
+                                )
+                            elif call_key in failed_tool_calls:
                                 cached = dict(failed_tool_calls[call_key])
                                 cached["duplicate_blocked"] = True
                                 cached["note"] = (
                                     "Duplicate failed MCP call skipped. Do not retry identical failing arguments; "
-                                    "choose a different approach or explain the issue clearly to the user."
+                                    "explain the exact backend error clearly to the user."
                                 )
                                 payload, is_error = cached, True
                                 dur_ms = 0.0
                                 logger.info(
                                     "Skipped duplicate failed MCP tool call '%s' (conversation_id=%s)",
                                     name,
+                                    conv_id,
+                                )
+                            elif name in ("preview_order", "place_order") and det_block_key in deterministic_blocks:
+                                cached = dict(deterministic_blocks[det_block_key])
+                                cached["duplicate_blocked"] = True
+                                cached["note"] = (
+                                    f"Repeated rejected '{name}' skipped because cart/state has not changed. "
+                                    "Explain the issue clearly or ask the user for clarification/approval."
+                                )
+                                payload, is_error = cached, True
+                                dur_ms = 0.0
+                                logger.info(
+                                    "Skipped repeated deterministic rejected '%s' at state_version=%d (conversation_id=%s)",
+                                    name,
+                                    state_version,
                                     conv_id,
                                 )
                             elif call_key in seen_search_calls:
@@ -876,6 +987,7 @@ async def run_genie_turn(
                                     conv_id,
                                 )
                             else:
+                                step_all_blocked = False
                                 try:
                                     mcp_res = await mcp_session.call_tool(name, args)
                                     payload, is_error = _extract_result_payload(mcp_res)
@@ -899,14 +1011,22 @@ async def run_genie_turn(
                                         is_error,
                                         conv_id,
                                     )
-                                if not is_error and name == "search_restaurants":
-                                    if isinstance(payload, dict):
+                                if not is_error:
+                                    if name == "search_restaurants" and isinstance(payload, dict):
                                         seen_search_calls[call_key] = payload
-                                if is_error:
+                                    if name in ("add_to_cart", "preview_order", "place_order"):
+                                        state_version += 1
+                                    if name == "preview_order":
+                                        preview_created_this_turn = True
+                                else:
                                     err_text = json.dumps(payload, default=str)
                                     failed_tool_calls[call_key] = (
                                         payload if isinstance(payload, dict) else {"error": err_text}
                                     )
+                                    if any(code in err_text for code in deterministic_error_codes):
+                                        deterministic_blocks[det_block_key] = (
+                                            payload if isinstance(payload, dict) else {"error": err_text}
+                                        )
                                     if (
                                         name == "add_to_cart"
                                         and req_dish_id
@@ -940,6 +1060,12 @@ async def run_genie_turn(
                             )
 
                         contents.append(types.Content(role="user", parts=response_parts))
+                        if step_all_blocked:
+                            consecutive_blocked_steps += 1
+                            if consecutive_blocked_steps >= 2:
+                                break
+                        else:
+                            consecutive_blocked_steps = 0
 
                     # If the tool-call step limit was reached without a final text reply,
                     # run one tool-free synthesis call so the user gets an honest grounded answer.

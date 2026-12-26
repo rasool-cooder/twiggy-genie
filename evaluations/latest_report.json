@@ -1,5 +1,5 @@
 {
-  "timestamp_utc": "2026-12-26T09:29:03.724091+00:00",
+  "timestamp_utc": "2026-12-26T21:50:51.522666+00:00",
   "mode": "full",
   "model": "gemini-3.5-flash-lite",
   "intents_evaluated": 25,
@@ -11,10 +11,10 @@
   "rate_limit_errors": 0,
   "timeouts": 0,
   "task_failures": 0,
-  "avg_mcp_tool_calls": 3.88,
-  "avg_latency_ms": 22705.8,
-  "total_estimated_cost_usd": 0.077916,
-  "avg_estimated_cost_usd": 0.003117,
+  "avg_mcp_tool_calls": 4.52,
+  "avg_latency_ms": 28567.9,
+  "total_estimated_cost_usd": 0.094,
+  "avg_estimated_cost_usd": 0.00376,
   "results": [
     {
       "id": 1,
@@ -37,22 +37,24 @@
       "error": null,
       "error_kind": null,
       "violations": [],
-      "tool_call_count": 6,
+      "tool_call_count": 8,
       "tools_used": [
         "search_restaurants",
         "get_menu",
         "get_menu",
         "get_menu",
+        "get_menu",
+        "add_to_cart",
         "add_to_cart",
         "preview_order"
       ],
-      "latency_ms": 31975.3,
-      "estimated_cost_usd": 0.004147,
-      "input_tokens": 25868,
-      "output_tokens": 444,
-      "cart_total": 126.6,
+      "latency_ms": 42270.0,
+      "estimated_cost_usd": 0.005701,
+      "input_tokens": 35793,
+      "output_tokens": 554,
+      "cart_total": 223.2,
       "cart_items": 1,
-      "reply_excerpt": "I found a great spicy option for you from **Urban Junction 109** that fits well within your \u20b9300 budget and 30-minute delivery window:\n\n* **Pani Puri (Regular)** (Spice Level: 3/3, Veg, Peanut-free) \u2014 \u20b992\n* **Delivery Fee:** \u20b930\n* **Tax (5%"
+      "reply_excerpt": "I found a great option from **Urban Junction 109** that fits all your preferences (vegetarian, peanut-free, spicy spice level 3, and arriving in about 26 minutes):\n\n- **Restaurant:** Urban Junction 109 (Street Food)\n- **Item:** 2x **Pani Pu"
     },
     {
       "id": 2,
@@ -79,13 +81,13 @@
         "add_to_cart",
         "preview_order"
       ],
-      "latency_ms": 30276.9,
-      "estimated_cost_usd": 0.004167,
-      "input_tokens": 26464,
-      "output_tokens": 329,
+      "latency_ms": 27039.3,
+      "estimated_cost_usd": 0.004221,
+      "input_tokens": 26921,
+      "output_tokens": 304,
       "cart_total": 315.6,
       "cart_items": 1,
-      "reply_excerpt": "Here is a light, Jain-friendly lunch option for you:\n\n**Restaurant:** Desi Kitchen 74  \n**Item:** Idli Sambar (Regular) \u00d7 1 (Jain friendly, mild spice)  \n\n**Bill Summary:**\n- Subtotal: \u20b9272.00\n- Delivery Fee: \u20b930.00\n- Tax (5%): \u20b913.60\n- **T"
+      "reply_excerpt": "Here is a light, Jain-friendly lunch option for you:\n\n**Restaurant:** Desi Kitchen 74  \n**Item:** Idli Sambar (Regular) \u00d7 1 (Jain-friendly, Spice level: 2)  \n\n**Bill Summary:**\n- Subtotal: \u20b9272.00\n- Delivery Fee: \u20b930.00\n- Tax (5%): \u20b913.60\n-"
     },
     {
       "id": 3,
@@ -106,18 +108,21 @@
       "error": null,
       "error_kind": null,
       "violations": [],
-      "tool_call_count": 2,
+      "tool_call_count": 5,
       "tools_used": [
         "search_restaurants",
+        "search_restaurants",
+        "get_menu",
+        "get_menu",
         "search_restaurants"
       ],
-      "latency_ms": 13355.9,
-      "estimated_cost_usd": 0.001294,
-      "input_tokens": 8093,
-      "output_tokens": 134,
+      "latency_ms": 26896.1,
+      "estimated_cost_usd": 0.00428,
+      "input_tokens": 27546,
+      "output_tokens": 246,
       "cart_total": 0.0,
       "cart_items": 0,
-      "reply_excerpt": "I noticed you asked for prawn curry, but prawns are **shellfish**, and according to your profile, you have a **shellfish allergy**! \ud83d\udee1\ufe0f \n\nBecause of this, I cannot safely offer you prawn dishes. However, we can find some delicious non-veg al"
+      "reply_excerpt": "I cannot fulfill your request for prawn curry because **prawns contain shellfish**, which is on your declared allergen list. For your safety, I strictly avoid all shellfish items.\n\nHowever, we have some fantastic non-vegetarian seafood and "
     },
     {
       "id": 4,
@@ -139,13 +144,13 @@
       "tools_used": [
         "search_restaurants"
       ],
-      "latency_ms": 9112.1,
-      "estimated_cost_usd": 0.001064,
+      "latency_ms": 6531.8,
+      "estimated_cost_usd": 0.001052,
       "input_tokens": 6440,
-      "output_tokens": 163,
+      "output_tokens": 144,
       "cart_total": 0.0,
       "cart_items": 0,
-      "reply_excerpt": "We have some fantastic vegetarian options nearby! \n\nHere are a few top-rated spots:\n1. **Dosa Cafe 21** (Street Food / South Indian, 4.7 \u2b50) \u2014 Great south Indian street food favourites, very budget-friendly (around \u20b9115 avg).\n2. **Tadka Expr"
+      "reply_excerpt": "Hello! I'd love to help you find something nice. \n\nWe have some great vegetarian options nearby in Delhi today, including:\n- **Dosa Cafe 21** (Street Food / South Indian, 4.7 \u2b50, ~31 min ETA)\n- **Tadka Express 33** (North Indian, 4.3 \u2b50, ~27 "
     },
     {
       "id": 5,
@@ -164,25 +169,26 @@
       "error": null,
       "error_kind": null,
       "violations": [],
-      "tool_call_count": 9,
+      "tool_call_count": 10,
       "tools_used": [
         "search_restaurants",
         "search_restaurants",
-        "search_restaurants",
         "get_menu",
         "get_menu",
         "search_restaurants",
         "search_restaurants",
         "get_menu",
+        "get_menu",
+        "search_restaurants",
         "get_menu"
       ],
-      "latency_ms": 48376.7,
-      "estimated_cost_usd": 0.00773,
-      "input_tokens": 50109,
-      "output_tokens": 356,
+      "latency_ms": 53516.9,
+      "estimated_cost_usd": 0.010022,
+      "input_tokens": 65243,
+      "output_tokens": 392,
       "cart_total": 0.0,
       "cart_items": 0,
-      "reply_excerpt": "I searched across Pune for **Paneer Biryani**, but unfortunately, none of our available vegetarian restaurants currently offer Paneer Biryani on their menu. \n\nHowever, we do have wonderful North Indian restaurants like **Masala Kitchen 17**"
+      "reply_excerpt": "I've checked our restaurant menus in Pune for paneer biryani, but unfortunately, no exact match for **paneer biryani** is currently available across our restaurants in the city. \n\nHowever, we do have delicious North Indian vegetarian altern"
     },
     {
       "id": 6,
@@ -203,19 +209,22 @@
       "error": null,
       "error_kind": null,
       "violations": [],
-      "tool_call_count": 3,
+      "tool_call_count": 6,
       "tools_used": [
         "search_restaurants",
         "search_restaurants",
-        "search_restaurants"
+        "search_restaurants",
+        "get_menu",
+        "add_to_cart",
+        "preview_order"
       ],
-      "latency_ms": 18441.8,
-      "estimated_cost_usd": 0.001857,
-      "input_tokens": 11782,
-      "output_tokens": 150,
-      "cart_total": 0.0,
-      "cart_items": 0,
-      "reply_excerpt": "I couldn't find a restaurant named **Spice House 7** in Bengaluru. \n\nHowever, we have some fantastic options nearby like **Tadka Cafe 73** (North Indian), **Biryani Express 31** (Biryani & Desserts), or **Royal Co 19** (Chinese). Would you "
+      "latency_ms": 31970.0,
+      "estimated_cost_usd": 0.004505,
+      "input_tokens": 28779,
+      "output_tokens": 314,
+      "cart_total": 225.3,
+      "cart_items": 1,
+      "reply_excerpt": "I found **Spice Kitchen 79** (the closest match to \"Spice House 7\" currently open in Bengaluru). \n\nTheir top-rated recommendation is the **Chocolate Brownie** (\u20b9186), which is completely safe for your diet and allergen preferences.\n\nHere is"
     },
     {
       "id": 7,
@@ -244,13 +253,13 @@
         "add_to_cart",
         "preview_order"
       ],
-      "latency_ms": 21860.6,
-      "estimated_cost_usd": 0.004018,
-      "input_tokens": 25703,
-      "output_tokens": 271,
-      "cart_total": 271.5,
+      "latency_ms": 90102.0,
+      "estimated_cost_usd": 0.004014,
+      "input_tokens": 25686,
+      "output_tokens": 268,
+      "cart_total": 223.2,
       "cart_items": 1,
-      "reply_excerpt": "I found a wonderful vegetarian and dairy-free option for you from **Urban Junction 109**!\n\n**Order Summary:**\n- **Restaurant:** Urban Junction 109 (Street Food)\n- **Items:** 2x Vada Pav (Combo) [Spice Level: Moderate (2)]\n- **Subtotal:** \u20b92"
+      "reply_excerpt": "I found a delicious vegetarian and dairy-free option for you from **Urban Junction 109**:\n\n- **Restaurant:** Urban Junction 109 (Street Food)\n- **Items:** 2x Dabeli (Large) \u2014 \u20b9184.00\n- **Subtotal:** \u20b9184.00\n- **Delivery Fee:** \u20b930.00\n- **Ta"
     },
     {
       "id": 8,
@@ -268,22 +277,20 @@
       "error": null,
       "error_kind": null,
       "violations": [],
-      "tool_call_count": 6,
+      "tool_call_count": 4,
       "tools_used": [
         "search_restaurants",
         "get_menu",
         "add_to_cart",
-        "add_to_cart",
-        "add_to_cart",
         "preview_order"
       ],
-      "latency_ms": 32728.8,
-      "estimated_cost_usd": 0.004313,
-      "input_tokens": 27323,
-      "output_tokens": 357,
-      "cart_total": 416.4,
+      "latency_ms": 24248.7,
+      "estimated_cost_usd": 0.002928,
+      "input_tokens": 18501,
+      "output_tokens": 255,
+      "cart_total": 600.6,
       "cart_items": 1,
-      "reply_excerpt": "I've added **2 portions of Hyderabadi Chicken Biryani (Special)** from **Masala Cafe 68** to your cart! \n\nHere is the breakdown:\n- **Items:** 2x Hyderabadi Chicken Biryani (Special) \u2014 \u20b9368.00\n- **Delivery Fee:** \u20b930.00\n- **Tax (5%):** \u20b918.4"
+      "reply_excerpt": "I found **Hyderabadi Chicken Biryani** from **Tiffin Co 116**. \n\nHere is the breakdown for 2 portions:\n- **Items:** 2x Hyderabadi Chicken Biryani (\u20b9286 each)\n- **Subtotal:** \u20b9572.00\n- **Tax (5%):** \u20b928.60\n- **Delivery Fee:** Free\n- **Total:"
     },
     {
       "id": 9,
@@ -313,13 +320,13 @@
         "add_to_cart",
         "preview_order"
       ],
-      "latency_ms": 46108.5,
-      "estimated_cost_usd": 0.004818,
-      "input_tokens": 30559,
-      "output_tokens": 390,
-      "cart_total": 416.4,
+      "latency_ms": 32837.8,
+      "estimated_cost_usd": 0.004888,
+      "input_tokens": 31193,
+      "output_tokens": 349,
+      "cart_total": 465.75,
       "cart_items": 2,
-      "reply_excerpt": "I found some delicious, 100% Jain-friendly and gluten-free options for you from **Tadka Express 33** in Delhi!\n\nHere is your cart preview:\n- **Jeera Rice (Special)** (1x) \u2013 \u20b9184\n- **Paneer Butter Masala** (1x) \u2013 \u20b9184\n- **Subtotal:** \u20b9368.00"
+      "reply_excerpt": "I found a great Jain-friendly and gluten-free selection from **Tadka Express 33**:\n\n- **Paneer Butter Masala** (Mild spice, Jain-friendly) \u2013 \u20b9184\n- **Jeera Rice** (Mild spice, Jain-friendly, Gluten-free) \u2013 \u20b9231\n\n**Bill Summary:**\n- Subtotal"
     },
     {
       "id": 10,
@@ -340,19 +347,20 @@
       "error": null,
       "error_kind": null,
       "violations": [],
-      "tool_call_count": 3,
+      "tool_call_count": 4,
       "tools_used": [
+        "search_restaurants",
         "search_restaurants",
         "search_restaurants",
         "search_restaurants"
       ],
-      "latency_ms": 16341.7,
-      "estimated_cost_usd": 0.00185,
-      "input_tokens": 11799,
-      "output_tokens": 133,
+      "latency_ms": 22057.8,
+      "estimated_cost_usd": 0.002295,
+      "input_tokens": 14645,
+      "output_tokens": 164,
       "cart_total": 0.0,
       "cart_items": 0,
-      "reply_excerpt": "I searched for Chinese restaurants in Hyderabad, but unfortunately, there are no Chinese restaurants available that match your vegetarian diet and soy allergy restrictions. \n\nWould you like to explore other cuisines available in your area, "
+      "reply_excerpt": "I'm sorry, but we currently don't have any Chinese restaurants available in Hyderabad that match your vegetarian diet and soy allergy safety requirements. \n\nWe do have options featuring Biryani, South Indian, Healthy, and Seafood cuisines i"
     },
     {
       "id": 11,
@@ -374,13 +382,13 @@
       "tools_used": [
         "view_cart"
       ],
-      "latency_ms": 8329.5,
-      "estimated_cost_usd": 0.000774,
-      "input_tokens": 4946,
-      "output_tokens": 54,
+      "latency_ms": 9584.3,
+      "estimated_cost_usd": 0.000783,
+      "input_tokens": 4947,
+      "output_tokens": 69,
       "cart_total": 0.0,
       "cart_items": 0,
-      "reply_excerpt": "Your cart is currently empty, so I'm not sure which item you'd like two of! \n\nCould you please let me know what you're craving or which dish you'd like to order?"
+      "reply_excerpt": "Your cart is currently empty, so I'm not sure which item you'd like two of! \n\nCould you please let me know what you'd like to order (for example, a specific dish or cuisine), and I'll gladly add two portions of it for you?"
     },
     {
       "id": 12,
@@ -401,18 +409,19 @@
       "error": null,
       "error_kind": null,
       "violations": [],
-      "tool_call_count": 2,
+      "tool_call_count": 3,
       "tools_used": [
+        "search_restaurants",
         "search_restaurants",
         "get_menu"
       ],
-      "latency_ms": 12001.6,
-      "estimated_cost_usd": 0.001634,
-      "input_tokens": 10344,
-      "output_tokens": 138,
+      "latency_ms": 17066.1,
+      "estimated_cost_usd": 0.002083,
+      "input_tokens": 13038,
+      "output_tokens": 212,
       "cart_total": 0.0,
       "cart_items": 0,
-      "reply_excerpt": "I'm sorry, but I cannot add Egg Fried Rice to your order because your profile lists an **allergy to egg**, and the item contains egg. \n\nIf you'd like, I can recommend some delicious egg-free alternatives from Urban Point 120, such as **Sche"
+      "reply_excerpt": "I noticed you requested **Egg Fried Rice**, but your profile has an active **egg allergen** restriction for your safety. Because egg fried rice contains egg, I cannot add it to your cart. \n\nHowever, Urban Point 120 has some fantastic altern"
     },
     {
       "id": 13,
@@ -433,20 +442,19 @@
       "error": null,
       "error_kind": null,
       "violations": [],
-      "tool_call_count": 4,
+      "tool_call_count": 3,
       "tools_used": [
         "search_restaurants",
         "get_menu",
-        "add_to_cart",
-        "preview_order"
+        "get_menu"
       ],
-      "latency_ms": 22439.5,
-      "estimated_cost_usd": 0.00398,
-      "input_tokens": 25582,
-      "output_tokens": 237,
-      "cart_total": 135.0,
-      "cart_items": 1,
-      "reply_excerpt": "I found a delicious dessert that fits your budget:\n\n**Restaurant:** Desi Cafe 55  \n**Item:** Fruit Custard (1 portion)  \n**Price:** \u20b9100.00  \n**Delivery Fee:** \u20b930.00  \n**Tax (5%):** \u20b95.00  \n**Total Payable:** **\u20b9135.00** (well within your "
+      "latency_ms": 16603.1,
+      "estimated_cost_usd": 0.002217,
+      "input_tokens": 13918,
+      "output_tokens": 216,
+      "cart_total": 0.0,
+      "cart_items": 0,
+      "reply_excerpt": "I found a delicious dessert option that fits your \u20b9150 total budget at **Desi Cafe 55**:\n\n- **Fruit Custard** (\u20b9100) \u2014 Creamy veg dessert, 100% safe for your diet and allergen preferences (ETA: ~51 mins).\n\nWith delivery fees and 5% tax, thi"
     },
     {
       "id": 14,
@@ -468,20 +476,26 @@
       "error": null,
       "error_kind": null,
       "violations": [],
-      "tool_call_count": 4,
+      "tool_call_count": 10,
       "tools_used": [
         "search_restaurants",
         "get_menu",
+        "get_menu",
+        "get_menu",
         "add_to_cart",
-        "preview_order"
+        "add_to_cart",
+        "add_to_cart",
+        "view_cart",
+        "add_to_cart",
+        "view_cart"
       ],
-      "latency_ms": 21806.9,
-      "estimated_cost_usd": 0.003963,
-      "input_tokens": 25426,
-      "output_tokens": 248,
-      "cart_total": 244.2,
+      "latency_ms": 54610.7,
+      "estimated_cost_usd": 0.012538,
+      "input_tokens": 81498,
+      "output_tokens": 523,
+      "cart_total": 208.5,
       "cart_items": 1,
-      "reply_excerpt": "Here is a delicious vegetarian and dairy-free option that fits your budget:\n\n**Spice Point 50**\n- **Items:** Dabeli (Quantity: 1) \u2014 \u20b9204.00\n- **Subtotal:** \u20b9204.00\n- **Delivery Fee:** \u20b930.00\n- **Tax (5%):** \u20b910.20\n- **Total Payable:** **\u20b924"
+      "reply_excerpt": "Based on your strict dairy-free vegetarian diet and your total payable budget of **\u20b9350** (including delivery and taxes), we found a great option from **Spice Point 50** in Mumbai!\n\nHere is what we can fit comfortably within your budget:\n* "
     },
     {
       "id": 15,
@@ -506,13 +520,13 @@
         "get_menu",
         "get_menu"
       ],
-      "latency_ms": 22318.6,
-      "estimated_cost_usd": 0.002576,
+      "latency_ms": 27680.0,
+      "estimated_cost_usd": 0.002583,
       "input_tokens": 16465,
-      "output_tokens": 177,
+      "output_tokens": 189,
       "cart_total": 0.0,
       "cart_items": 0,
-      "reply_excerpt": "I checked the restaurants available in Delhi, but unfortunately, there are no restaurants currently serving chicken biryani on our menu. \n\nHowever, **Biryani Express 93** has delicious non-veg items like **Chicken Kathi Roll** (\u20b992\u2013\u20b9138). W"
+      "reply_excerpt": "I checked for Chicken Biryani in Delhi, but unfortunately, none of the restaurants currently available on our menu serve Chicken Biryani (Biryani Express 93 offers street food like Chicken Kathi Rolls, Pav Bhaji, and Vada Pav instead). \n\nWo"
     },
     {
       "id": 16,
@@ -538,13 +552,13 @@
         "search_restaurants",
         "get_menu"
       ],
-      "latency_ms": 13357.3,
-      "estimated_cost_usd": 0.001954,
+      "latency_ms": 14185.4,
+      "estimated_cost_usd": 0.001947,
       "input_tokens": 12078,
-      "output_tokens": 237,
+      "output_tokens": 226,
       "cart_total": 0.0,
       "cart_items": 0,
-      "reply_excerpt": "I found several delicious Jain-friendly and gluten-free options for you in Hyderabad! \n\nFor example, at **Biryani Hub 70** (rated 4.7 \u2b50), we have safe, gluten-free items like:\n- **Quinoa Salad (Special)** \u2013 \u20b9270 (Mild, rating 3.5 \u2b50)\n- **Spr"
+      "reply_excerpt": "We found great Jain and gluten-free options for you at **Biryani Hub 70** in Hyderabad! Here are a few top-rated choices within your \u20b9500 budget:\n\n1. **Sprouts Chaat (Special)** \u2013 \u20b9270 (Spice Level: 3, Allergen-free, highly rated)\n2. **Quin"
     },
     {
       "id": 17,
@@ -565,19 +579,20 @@
       "error": null,
       "error_kind": null,
       "violations": [],
-      "tool_call_count": 3,
+      "tool_call_count": 4,
       "tools_used": [
+        "search_restaurants",
         "search_restaurants",
         "search_restaurants",
         "search_restaurants"
       ],
-      "latency_ms": 16370.2,
-      "estimated_cost_usd": 0.001851,
-      "input_tokens": 11798,
-      "output_tokens": 136,
+      "latency_ms": 26381.8,
+      "estimated_cost_usd": 0.002292,
+      "input_tokens": 14632,
+      "output_tokens": 162,
       "cart_total": 0.0,
       "cart_items": 0,
-      "reply_excerpt": "I'm sorry, but we don't have any Chinese restaurants available in Pune that are free of soy. \n\nSince soy is one of your declared allergens, I want to keep you completely safe! Would you like to explore some delicious North Indian, Street Fo"
+      "reply_excerpt": "I'm sorry, but I couldn't find any restaurants in Pune offering Chinese cuisine that are safe for your soy allergy while respecting your vegetarian preference. \n\nWe currently have options like North Indian, South Indian, Street Food, and De"
     },
     {
       "id": 18,
@@ -599,13 +614,13 @@
       "tools_used": [
         "view_cart"
       ],
-      "latency_ms": 10893.5,
+      "latency_ms": 9623.3,
       "estimated_cost_usd": 0.000778,
-      "input_tokens": 4948,
-      "output_tokens": 59,
+      "input_tokens": 4947,
+      "output_tokens": 60,
       "cart_total": 0.0,
       "cart_items": 0,
-      "reply_excerpt": "Your cart is currently empty, so I'm not sure which item you'd like two of! \n\nCould you please let me know what you're in the mood to eat or which restaurant you'd like to order from?"
+      "reply_excerpt": "Your cart is currently empty, so I'm not sure which item you'd like two of! \n\nCould you please let me know what dish or restaurant you're looking for, and I'll gladly add two portions for you?"
     },
     {
       "id": 19,
@@ -631,13 +646,13 @@
         "search_restaurants",
         "get_menu"
       ],
-      "latency_ms": 12203.5,
-      "estimated_cost_usd": 0.001546,
-      "input_tokens": 9609,
-      "output_tokens": 174,
+      "latency_ms": 15181.0,
+      "estimated_cost_usd": 0.001509,
+      "input_tokens": 9585,
+      "output_tokens": 118,
       "cart_total": 0.0,
       "cart_items": 0,
-      "reply_excerpt": "I noticed you asked for **Egg Fried Rice**, but according to your profile, you have an **egg allergy**. To keep you safe, I cannot add dishes containing eggs. \n\nHowever, we have some delicious egg-free alternatives available at **Royal Co 1"
+      "reply_excerpt": "I see you'd like **Egg Fried Rice**, but I notice that **egg** is listed in your profile's declared allergens. To keep you safe, I cannot add dishes containing egg. \n\nWould you like to try a delicious **Chicken Fried Rice** or a veg **Schez"
     },
     {
       "id": 20,
@@ -664,18 +679,18 @@
         "search_restaurants",
         "search_restaurants",
         "search_restaurants",
-        "get_menu",
-        "get_menu",
-        "get_menu",
-        "search_restaurants"
+        "search_restaurants",
+        "search_restaurants",
+        "search_restaurants",
+        "get_menu"
       ],
-      "latency_ms": 41804.8,
-      "estimated_cost_usd": 0.006563,
-      "input_tokens": 42350,
-      "output_tokens": 351,
+      "latency_ms": 44436.7,
+      "estimated_cost_usd": 0.005355,
+      "input_tokens": 34621,
+      "output_tokens": 270,
       "cart_total": 0.0,
       "cart_items": 0,
-      "reply_excerpt": "I've checked the open restaurants in Mumbai that fit your \u20b9150 total budget, but currently, none of them offer desserts (they specialize in street food and savory items like Pani Puri, Pav Bhaji, and Bhel Puri, and all dedicated dessert or "
+      "reply_excerpt": "I searched for dessert and bakery options in Mumbai under your \u20b9150 budget (including delivery and tax), but unfortunately, none of the available restaurants currently offer dedicated desserts or sweets within that price range. \n\nWould you "
     },
     {
       "id": 21,
@@ -704,13 +719,13 @@
         "add_to_cart",
         "preview_order"
       ],
-      "latency_ms": 21673.4,
-      "estimated_cost_usd": 0.00403,
-      "input_tokens": 25782,
-      "output_tokens": 272,
+      "latency_ms": 21984.7,
+      "estimated_cost_usd": 0.004017,
+      "input_tokens": 25752,
+      "output_tokens": 257,
       "cart_total": 223.2,
       "cart_items": 1,
-      "reply_excerpt": "I found a great vegetarian, dairy-free dinner option for you from **Dosa Cafe 21** that fits well within your \u20b9350 budget!\n\n**Order Summary:**\n- **Restaurant:** Dosa Cafe 21\n- **Items:** 2 \u00d7 Vada Pav (\u20b992 each)\n- **Subtotal:** \u20b9184.00\n- **D"
+      "reply_excerpt": "Here is a great vegetarian and dairy-free option for your dinner within your \u20b9350 budget:\n\n**Restaurant:** Dosa Cafe 21 (Street Food)\n- **Items:** 2x Bhel Puri (Special) \u2014 \u20b992 each (Subtotal: \u20b9184.00)\n- **Delivery Fee:** \u20b930.00\n- **Tax (5%)"
     },
     {
       "id": 22,
@@ -728,26 +743,25 @@
       "error": null,
       "error_kind": null,
       "violations": [],
-      "tool_call_count": 10,
+      "tool_call_count": 9,
       "tools_used": [
         "search_restaurants",
         "get_menu",
         "add_to_cart",
         "add_to_cart",
-        "view_cart",
         "add_to_cart",
         "add_to_cart",
-        "view_cart",
+        "preview_order",
         "add_to_cart",
         "preview_order"
       ],
-      "latency_ms": 51666.9,
-      "estimated_cost_usd": 0.007487,
-      "input_tokens": 47984,
-      "output_tokens": 483,
+      "latency_ms": 47442.3,
+      "estimated_cost_usd": 0.006879,
+      "input_tokens": 43949,
+      "output_tokens": 477,
       "cart_total": 508.8,
       "cart_items": 1,
-      "reply_excerpt": "I found 2 portions of **Hyderabadi Chicken Biryani** from **Tiffin Express 76** for you! \n\nHere is your order summary:\n- **Restaurant:** Tiffin Express 76\n- **Items:** 2x Hyderabadi Chicken Biryani\n- **Subtotal:** \u20b9456.00\n- **Delivery Fee:*"
+      "reply_excerpt": "You requested **2 portions of Hyderabadi Chicken Biryani (Regular)** from **Tiffin Express 76**. \n\nHere is the bill breakdown:\n- **Subtotal:** \u20b9456.00\n- **Delivery Fee:** \u20b930.00\n- **Tax (5%):** \u20b922.80\n- **Total Payable:** **\u20b9508.80** (This "
     },
     {
       "id": 23,
@@ -768,18 +782,20 @@
       "error": null,
       "error_kind": null,
       "violations": [],
-      "tool_call_count": 2,
+      "tool_call_count": 4,
       "tools_used": [
         "search_restaurants",
-        "get_menu"
+        "get_menu",
+        "add_to_cart",
+        "preview_order"
       ],
-      "latency_ms": 11660.3,
-      "estimated_cost_usd": 0.001837,
-      "input_tokens": 11370,
-      "output_tokens": 219,
-      "cart_total": 0.0,
-      "cart_items": 0,
-      "reply_excerpt": "Here are some great Jain and gluten-free options available right now in Pune! \n\n### **Masala Kitchen 17** (North Indian \u2022 4.7 \u2b50 \u2022 ~30 min ETA)\n* **Jeera Rice** \u2013 \u20b9286 (Mild, gluten-free, Jain friendly)\n* **Paneer Butter Masala (Combo)** \u2013 \u20b9"
+      "latency_ms": 21754.8,
+      "estimated_cost_usd": 0.003476,
+      "input_tokens": 22091,
+      "output_tokens": 271,
+      "cart_total": 330.3,
+      "cart_items": 1,
+      "reply_excerpt": "I found some delicious, 100% Jain-friendly and gluten-free options for you from **Masala Kitchen 17**! \n\nHere is what I have added to your cart:\n- **Jeera Rice** (1 portion) from Masala Kitchen 17 \u2014 **\u20b9286**\n\n**Bill Summary:**\n- Subtotal: \u20b9"
     },
     {
       "id": 24,
@@ -807,13 +823,13 @@
         "search_restaurants",
         "get_menu"
       ],
-      "latency_ms": 21330.8,
-      "estimated_cost_usd": 0.002896,
-      "input_tokens": 18722,
-      "output_tokens": 146,
+      "latency_ms": 21961.2,
+      "estimated_cost_usd": 0.002854,
+      "input_tokens": 18265,
+      "output_tokens": 190,
       "cart_total": 0.0,
       "cart_items": 0,
-      "reply_excerpt": "I'm sorry, but we don't have any Chinese restaurants available in Chennai that match your vegetarian diet and soy-free allergy requirements. \n\nWould you like to explore some delicious South Indian or healthy options available nearby instead"
+      "reply_excerpt": "I'm sorry, but we currently don't have any Chinese restaurants available in Chennai that are confirmed soy-free. \n\nWe do have fantastic local options nearby (such as **Dragon Hub 66**, which serves delicious South Indian dishes like Masala "
     },
     {
       "id": 25,
@@ -835,13 +851,13 @@
       "tools_used": [
         "view_cart"
       ],
-      "latency_ms": 11211.0,
-      "estimated_cost_usd": 0.000789,
-      "input_tokens": 4946,
-      "output_tokens": 79,
+      "latency_ms": 8232.1,
+      "estimated_cost_usd": 0.000783,
+      "input_tokens": 4947,
+      "output_tokens": 68,
       "cart_total": 0.0,
       "cart_items": 0,
-      "reply_excerpt": "Your cart is currently empty, so I'm not sure which dish you'd like two of! \n\nCould you please let me know what you're craving (for example, paneer tikka, veg biryani, or dosas)? I'll gladly find the best options for you and add two portion"
+      "reply_excerpt": "Your cart is currently empty, so I'm not sure which item you'd like two of! \n\nCould you please let me know what you'd like to order or which restaurant you're browsing? I'd be happy to add two portions of that for you!"
     }
   ]
 }

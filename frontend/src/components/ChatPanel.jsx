@@ -78,9 +78,23 @@ export default function ChatPanel({
 
   const cartBlocked = Boolean(cart?.order_blocked)
   const hasCartItems = (cart?.item_count || 0) > 0
-  const hasPendingConfirmation = !cartBlocked && Boolean(preview?.confirmation_id || cart?.active_confirmation_id)
+  const previewMismatch = Boolean(
+    preview &&
+      (
+        (cart?.active_confirmation_id && preview.confirmation_id !== cart.active_confirmation_id) ||
+        (preview.cart_version != null && cart?.version != null && preview.cart_version !== cart.version) ||
+        (preview.total != null && cart?.total != null && Math.abs(Number(preview.total) - Number(cart.total)) > 0.005)
+      )
+  )
+  const expiresAt = preview?.expires_at || cart?.active_confirmation_expires_at
+  const isExpired = Boolean(expiresAt && new Date(expiresAt).getTime() <= Date.now())
+  const hasPendingConfirmation =
+    !cartBlocked &&
+    !previewMismatch &&
+    !isExpired &&
+    Boolean(preview?.confirmation_id || cart?.active_confirmation_id)
   const needsHighValue = Boolean(preview?.requires_high_value_confirm || cart?.requires_high_value_confirm)
-  const payableTotal = Number(preview?.total || cart?.total || 0).toFixed(2)
+  const payableTotal = Number(preview && !previewMismatch ? preview.total : cart?.total || 0).toFixed(2)
 
   return (
     <main className="flex-1 flex flex-col min-w-0 h-full bg-stone-50">
